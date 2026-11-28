@@ -178,5 +178,17 @@ mod tests {
         assert!(map["cs"].contains("grayscale"));
         assert!(map["pdl"].contains("image/jpeg"));
         assert!(map["pdl"].contains("application/pdf"));
+        assert_eq!(map["ty"], crate::model::PRODUCT_NAME);
+        assert_eq!(map["txtvers"], "1");
+    }
+
+    #[test]
+    fn local_hostname_is_a_single_dot_local_fqdn() {
+        // Reads `hostname -s` only; nothing is advertised.
+        let h = local_hostname();
+        assert!(h.ends_with(".local."), "{h}");
+        assert!(!h.ends_with(".local.local."), "{h}");
+        assert!(!h.contains(".."), "{h}");
+        assert!(h.len() > ".local.".len(), "{h}");
     }
 }

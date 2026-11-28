@@ -401,4 +401,84 @@ mod tests {
         let err = parse_from(["hp-m177", "scan", "--dpi", "x"]).unwrap_err().to_string();
         assert!(err.contains("invalid value 'x'"), "{err}");
     }
+
+    /// `run()` output forwarded line-by-line from the thread that runs it.
+    struct ChanWriter(std::sync::mpsc::Sender<String>, Vec<u8>);
+
+    impl Write for ChanWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.1.extend_from_slice(buf);
+            while let Some(i) = self.1.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.1.drain(..=i).collect();
+                let _ = self.0.send(String::from_utf8_lossy(&line).trim_end().to_string());
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `hp-m177 bridge` never returns, so it runs on a thread that is left
+    /// parked when the test ends (a child process would be killed before it
+    /// could report coverage). Returns the printed lines up to "Press Ctrl+C".
+    fn start_bridge_in_process(store: Store) -> Vec<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut store = store;
+            let cli = parse_from(["hp-m177", "bridge", "--no-advertise", "--bind", "127.0.0.1:0"])
+                .unwrap();
+            let mut out = ChanWriter(tx, Vec::new());
+            let _ = run(cli, &mut store, &UreqTransport::default(), &mut out);
+        });
+        let mut lines = Vec::new();
+        while let Ok(line) = rx.recv_timeout(Duration::from_secs(20)) {
+            let done = line.starts_with("Press Ctrl+C");
+            lines.push(line);
+            if done {
+                break;
+            }
+        }
+        lines
+    }
+
+    fn temp_store(label: &str) -> Store {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        Store::open(std::env::temp_dir().join(format!("hp-m177-clirun-{label}-{n}"))).unwrap()
+    }
+
+    #[test]
+    fn bridge_subcommand_serves_the_saved_scanner() {
+        let fake = crate::fake::FakeDevice::start().unwrap();
+        let mut store = temp_store("bridge");
+        let t = UreqTransport::default();
+        add_by_address(&mut store, &t, &fake.host(), Some(fake.port()), Some(fake.port())).unwrap();
+        let lines = start_bridge_in_process(store);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let origin = lines[0]
+            .strip_prefix("eSCL listening on ")
+            .and_then(|s| s.strip_suffix("/eSCL/ScannerCapabilities"))
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        assert_eq!(lines[1], "Press Ctrl+C to stop.");
+        let caps = t.get(&format!("{origin}/eSCL/ScannerCapabilities")).unwrap().text();
+        assert!(caps.contains("M177fw"), "{caps}");
+    }
+
+    #[test]
+    fn bridge_subcommand_without_scanner_uses_product_name() {
+        let lines = start_bridge_in_process(temp_store("bridge-empty"));
+        let origin = lines[0]
+            .strip_prefix("eSCL listening on ")
+            .and_then(|s| s.strip_suffix("/eSCL/ScannerCapabilities"))
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        let caps = UreqTransport::default()
+            .get(&format!("{origin}/eSCL/ScannerCapabilities"))
+            .unwrap()
+            .text();
+        assert!(caps.contains(crate::PRODUCT_NAME), "{caps}");
+    }
 }
