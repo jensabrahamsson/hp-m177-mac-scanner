@@ -118,7 +118,7 @@ hp-m177-gui
 Spotlight name: **HP Color LaserJet Pro MFP M177fw Scanner**.
 
 The window title is **HP Color LaserJet Pro MFP M177fw Scanner** (version
-**0.3.0**). Use **Discover**, **Add Scanner**, **Preview**, **Scan All**, and
+**0.4.0**). Use **Discover**, **Add Scanner**, **Preview**, **Scan All**, and
 **Scan** (or the **Scan** menu). **Scan** (Return or ⌘R) scans the whole
 page, or the rectangle dragged on a Preview (the button then reads **Scan
 Selection**; Escape drops the rectangle). **Scan All** is always a full-page

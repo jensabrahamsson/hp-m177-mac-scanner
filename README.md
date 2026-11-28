@@ -112,7 +112,7 @@ hp-m177-gui
 ```
 
 The window title is **HP Color LaserJet Pro MFP M177fw Scanner** version
-**0.3.0**. **Preview**, **Scan All**, and the primary **Scan** button sit
+**0.4.0**. **Preview**, **Scan All**, and the primary **Scan** button sit
 along the top; **Add Scanner**, **Discover**, and the settings live in the
 left column (all drawn as window subviews; stock `NSButton` cells do not
 appear here). **Scan** (Return or ⌘R) scans the whole page, or the crop

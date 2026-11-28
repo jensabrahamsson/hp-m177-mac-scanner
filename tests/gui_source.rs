@@ -312,12 +312,12 @@ fn docs_match_shipped_install_scan_and_gui_flags() {
         "README title must say Mac scanner client"
     );
     assert!(
-        include_str!("../Cargo.toml").contains("version = \"0.3.0\"")
-            && install.contains("0.3.0")
-            && swift.contains("0.3.0")
-            && readme.contains("0.3.0")
-            && usage.contains("0.3.0"),
-        "crate, app, UI, README, and USAGE must be version 0.3.0"
+        include_str!("../Cargo.toml").contains("version = \"0.4.0\"")
+            && install.contains("0.4.0")
+            && swift.contains("0.4.0")
+            && readme.contains("0.4.0")
+            && usage.contains("0.4.0"),
+        "crate, app, UI, README, and USAGE must be version 0.4.0"
     );
     assert!(
         readme.contains("Scan All") && usage.contains("dropdown"),
