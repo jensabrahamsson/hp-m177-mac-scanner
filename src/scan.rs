@@ -56,16 +56,43 @@ impl Progress {
     }
 }
 
+type Sink = std::rc::Rc<dyn Fn(Progress)>;
+
 thread_local! {
-    static PROGRESS: std::cell::RefCell<Option<Box<dyn Fn(Progress)>>> = std::cell::RefCell::new(None);
+    static PROGRESS: std::cell::RefCell<Option<Sink>> = std::cell::RefCell::new(None);
 }
 
 fn report(p: Progress) {
-    PROGRESS.with(|cell| {
-        if let Some(sink) = cell.borrow().as_ref() {
-            sink(p);
-        }
-    });
+    // Clone out first so the sink may itself scan without a BorrowMutError.
+    let sink = PROGRESS.with(|cell| cell.borrow().clone());
+    if let Some(sink) = sink {
+        sink(p);
+    }
+}
+
+/// Restores the previous sink even if scan() panics.
+struct SinkGuard(Option<Sink>);
+
+impl Drop for SinkGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        PROGRESS.with(|cell| *cell.borrow_mut() = prev);
+    }
+}
+
+/// One job at a time per device per process: the MFP runs one job anyway,
+/// and it makes any job carrying our own pid on that device a leftover we
+/// may cancel.
+fn device_lock(device: &DeviceRecord) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let port = match device.job {
+        JobProtocol::Soap { port } | JobProtocol::Wsd { port } | JobProtocol::Escl { port } => port,
+    };
+    let key = format!("{}:{port}", device.host);
+    let mut map = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(key).or_default().clone()
 }
 
 /// `scan()` that reports each phase to `on_progress` (same thread).
@@ -75,14 +102,20 @@ pub fn scan_with_progress(
     req: &ScanRequest,
     on_progress: impl Fn(Progress) + 'static,
 ) -> Result<ScanOutput> {
-    let previous = PROGRESS.with(|cell| cell.replace(Some(Box::new(on_progress))));
-    let result = scan(transport, device, req);
-    PROGRESS.with(|cell| *cell.borrow_mut() = previous);
-    result
+    let sink: Sink = std::rc::Rc::new(on_progress);
+    let _guard = SinkGuard(PROGRESS.with(|cell| cell.replace(Some(sink))));
+    scan(transport, device, req)
 }
 
-/// Cancel every job this client left on the device (never anyone else's).
-pub fn release_own_jobs(transport: &dyn Transport, device: &DeviceRecord) {
+/// Cancel every job this client abandoned on the device (never a running
+/// scan's, never anyone else's). Returns how many were cancelled.
+pub fn release_own_jobs(transport: &dyn Transport, device: &DeviceRecord) -> usize {
+    let lock = device_lock(device);
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    release_abandoned(transport, device)
+}
+
+fn release_abandoned(transport: &dyn Transport, device: &DeviceRecord) -> usize {
     let mut ports = vec![DEFAULT_WSD_PORT];
     match device.job {
         JobProtocol::Soap { port } | JobProtocol::Wsd { port } | JobProtocol::Escl { port } => {
@@ -90,9 +123,12 @@ pub fn release_own_jobs(transport: &dyn Transport, device: &DeviceRecord) {
         }
     }
     ports.dedup();
+    let mut cancelled = 0;
     for p in ports {
-        let _ = wsd_release_own_jobs(transport, &wsd::scanner_url(&device.host, p));
+        let (n, _) = wsd_release_own_jobs(transport, &wsd::scanner_url(&device.host, p));
+        cancelled += n;
     }
+    cancelled
 }
 
 pub fn scan(
@@ -101,14 +137,14 @@ pub fn scan(
     req: &ScanRequest,
 ) -> Result<ScanOutput> {
     req.validate()?;
+    let lock = device_lock(device);
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
     report(Progress::Connecting);
+    // Every protocol shares one scan engine: a job we left pending on WSD
+    // shows up as "Processing/Busy" on SOAP and eSCL too.
+    release_abandoned(transport, device);
     match &device.job {
-        JobProtocol::Soap { port } => {
-            // SOAP and WSD share one scan engine: a job we left pending on
-            // WSD shows up as "Processing/Busy" here and blocks SOAP too.
-            release_own_jobs(transport, device);
-            soap_then_wsd(transport, &device.host, *port, req)
-        }
+        JobProtocol::Soap { port } => soap_then_wsd(transport, &device.host, *port, req),
         JobProtocol::Escl { port } => match escl_scan(transport, &device.host, *port, req) {
             Ok(out) => Ok(out),
             Err(e) if should_fallback_from_escl(&e) => {
@@ -210,6 +246,10 @@ fn wsd_after_soap(
 ) -> Result<ScanOutput> {
     match wsd_scan(transport, host, soap_port, req) {
         Ok(out) => Ok(out),
+        // The SOAP port answered as a WSD scanner and the job itself failed
+        // (busy, empty ADF, timeout): a second full attempt on 3911 would
+        // only double the wait on the same engine.
+        Err(w) if !wsd_service_absent(&w) => Err(w),
         Err(w) => wsd_scan(transport, host, DEFAULT_WSD_PORT, req).map_err(|w2| {
             if matches!(w2, Error::ScannerBusy(_) | Error::AdfEmpty) {
                 return w2;
@@ -226,6 +266,11 @@ fn wsd_after_soap(
             }
         }),
     }
+}
+
+/// Errors that mean "no WSD scan service here" (live 8289/scanner: Error 8).
+fn wsd_service_absent(e: &Error) -> bool {
+    matches!(e, Error::Protocol(_) | Error::Http { .. } | Error::Transport { .. })
 }
 
 fn soap_scan(
@@ -631,9 +676,10 @@ fn wsd_scan(
     let url = wsd::scanner_url(host, port);
     let created = wsd_create_when_free(transport, &url, req)?;
     let result = wsd_retrieve(transport, &url, req, &created);
-    if result.is_err() {
-        wsd_cancel(transport, &url, &created.job_id);
-    }
+    // Always close the job: after an error nobody will retrieve it, and an
+    // ADF job keeps its remaining pages (blocking the MFP) until closed.
+    // On a completed platen job this is a harmless JobIdNotFound.
+    wsd_cancel(transport, &url, &created.job_id);
     result
 }
 
@@ -644,7 +690,7 @@ fn wsd_create_when_free(
 ) -> Result<soap::CreatedJob> {
     let busy_since = Instant::now();
     loop {
-        let foreign = match wsd_release_own_jobs(transport, url) {
+        let foreign = match wsd_release_own_jobs(transport, url).1 {
             Engine::Free => None,
             Engine::HeldBy(id) => Some(id),
             // GetActiveJobs answers in milliseconds even while a job is
@@ -668,7 +714,7 @@ fn wsd_create_when_free(
             Err(e) => {
                 // The device may have created the job even though we never
                 // saw the answer. Do not leave it holding the scanner.
-                let _ = wsd_release_own_jobs(transport, url);
+                release_this_process_jobs(transport, url);
                 return Err(e);
             }
         };
@@ -680,8 +726,15 @@ fn wsd_create_when_free(
             thread::sleep(WSD_BUSY_POLL);
             continue;
         }
-        return soap::parse_create_job(&answer);
+        return soap::parse_create_job(&answer).map_err(|e| {
+            release_this_process_jobs(transport, url);
+            e
+        });
     }
+}
+
+fn release_this_process_jobs(transport: &dyn Transport, url: &str) {
+    let _ = wsd_release_own_jobs(transport, url);
 }
 
 enum Engine {
@@ -693,29 +746,35 @@ enum Engine {
     Silent(Error),
 }
 
-/// Cancel every pending job this client created and report who, if anyone,
-/// still holds the scanner.
-fn wsd_release_own_jobs(transport: &dyn Transport, url: &str) -> Engine {
-    let listed = transport.execute(wsd::request(
-        url,
-        wsd::ACTION_GET_ACTIVE_JOBS,
-        wsd::get_active_jobs_xml(url),
-        WSD_JOB_ADMIN_TIMEOUT,
-    ));
-    let xml = match listed {
-        Ok(r) => r.text(),
-        Err(e @ (Error::Transport { .. } | Error::Timeout(_))) => return Engine::Silent(e),
-        Err(_) => return Engine::Free,
+/// Cancel every pending job this client abandoned; report how many, and
+/// who, if anyone, still holds the scanner. Caller holds the device lock.
+fn wsd_release_own_jobs(transport: &dyn Transport, url: &str) -> (usize, Engine) {
+    let list = || {
+        transport.execute(wsd::request(
+            url,
+            wsd::ACTION_GET_ACTIVE_JOBS,
+            wsd::get_active_jobs_xml(url),
+            WSD_JOB_ADMIN_TIMEOUT,
+        ))
     };
+    // One retry: a single dropped answer (e.g. waking from sleep) must not
+    // fail the scan; two in a row mean the service is gone.
+    let xml = match list().or_else(|_| list()) {
+        Ok(r) => r.text(),
+        Err(e @ (Error::Transport { .. } | Error::Timeout(_))) => return (0, Engine::Silent(e)),
+        Err(_) => return (0, Engine::Free),
+    };
+    let mut cancelled = 0;
     let mut held_by = None;
     for job in wsd::parse_active_jobs(&xml) {
-        if job.is_ours() {
+        if job.is_abandoned_by_us() {
             wsd_cancel(transport, url, &job.id);
+            cancelled += 1;
         } else if held_by.is_none() {
             held_by = Some(job.id);
         }
     }
-    held_by.map_or(Engine::Free, Engine::HeldBy)
+    (cancelled, held_by.map_or(Engine::Free, Engine::HeldBy))
 }
 
 fn wsd_cancel(transport: &dyn Transport, url: &str, job_id: &str) {

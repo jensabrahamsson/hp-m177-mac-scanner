@@ -19,10 +19,48 @@ pub const ACTION_RETRIEVE: &str =
 pub const ACTION_GET_ACTIVE_JOBS: &str =
     "http://schemas.microsoft.com/windows/2006/08/wdp/scan/GetActiveJobs";
 pub const ACTION_CANCEL: &str = "http://schemas.microsoft.com/windows/2006/08/wdp/scan/CancelJob";
-/// `JobName` / `JobOriginatingUserName` on every job this client creates.
-/// Jobs carrying it are ours to cancel; anything else belongs to another
-/// computer and is never touched.
+/// Prefix of `JobName` / `JobOriginatingUserName` on every job this client
+/// creates. The full owner is `hp-m177/<machine>/<pid>` (the firmware keeps
+/// the whole string); builds before that used plain `hp-m177`.
 pub const JOB_OWNER: &str = "hp-m177";
+
+/// Short, stable id for this Mac: a hash of its host name, so the name
+/// itself never goes to the printer.
+fn machine_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let name = std::process::Command::new("hostname")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        // FNV-1a: stable across Rust versions, unlike DefaultHasher.
+        let mut h: u32 = 0x811c9dc5;
+        for b in name.bytes() {
+            h ^= b as u32;
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        format!("{h:08x}")
+    })
+}
+
+/// Owner string for jobs created by process `pid` on this Mac.
+pub fn job_owner_for_pid(pid: u32) -> String {
+    format!("{JOB_OWNER}/{}/{pid}", machine_id())
+}
+
+/// Owner string for jobs this process creates.
+pub fn job_owner() -> String {
+    job_owner_for_pid(std::process::id())
+}
+
+fn process_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_or(true, |s| s.success())
+}
 pub const ACTION_TRANSFER_GET: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Get";
 
 pub fn scanner_url(host: &str, port: u16) -> String {
@@ -84,7 +122,7 @@ pub fn create_scan_job_xml(to: &str, req: &ScanRequest) -> String {
 </sca:MediaFront></sca:MediaSides>
 </sca:DocumentParameters>
 </sca:ScanTicket></sca:CreateScanJobRequest>"#,
-        owner = JOB_OWNER,
+        owner = job_owner(),
         rx = region.x,
         ry = region.y,
         rw = region.width,
@@ -127,8 +165,27 @@ pub struct ActiveJob {
 }
 
 impl ActiveJob {
-    pub fn is_ours(&self) -> bool {
-        self.owner == JOB_OWNER
+    /// True when this client created the job and its creator is gone, so
+    /// nobody will ever retrieve it. Callers hold the in-process scan lock,
+    /// so a job carrying our own pid is a leftover too. A job from a live
+    /// hp-m177 process, another Mac, or another program is never "ours".
+    pub fn is_abandoned_by_us(&self) -> bool {
+        if self.owner == JOB_OWNER {
+            return true;
+        }
+        let mut parts = self.owner.splitn(3, '/');
+        let (Some(JOB_OWNER), Some(machine), Some(pid)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        if machine != machine_id() {
+            return false;
+        }
+        match pid.parse::<u32>() {
+            Ok(p) if p == std::process::id() => true,
+            Ok(p) => !process_alive(p),
+            Err(_) => false,
+        }
     }
 }
 
@@ -283,7 +340,13 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].id, "135");
         assert_eq!(pending[0].state, "Pending");
-        assert!(pending[0].is_ours());
+        assert!(pending[0].is_abandoned_by_us(), "legacy plain hp-m177 owner");
+        let other_mac = ActiveJob {
+            id: "1".into(),
+            owner: "hp-m177/00000000/1".into(),
+            state: "Pending".into(),
+        };
+        assert!(!other_mac.is_abandoned_by_us() || machine_id() == "00000000");
         assert!(parse_active_jobs(include_str!("../fixtures/live/wsd-GetActiveJobs-empty.xml")).is_empty());
         assert!(is_not_accepting_jobs(include_str!(
             "../fixtures/live/wsd-CreateScanJob-NotAcceptingJobs.xml"

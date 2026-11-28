@@ -46,6 +46,7 @@ fn platen(dpi: u32) -> ScanRequest {
 #[test]
 fn job_left_behind_by_an_earlier_run_does_not_block_the_next_scan() {
     let (fake, rec) = live_like(FakeOptions {
+        // Owner string of builds before per-process owners: always stale.
         pending_wsd_jobs: vec!["hp-m177".into()],
         ..FakeOptions::default()
     });
@@ -159,4 +160,84 @@ fn cli_release_cancels_only_our_jobs() {
     let left = fake.active_wsd_jobs();
     assert_eq!(left.len(), 1, "{left:?}");
     assert_eq!(left[0].user, "OFFICE-PC");
+}
+
+// ---- Ownership: only jobs whose creator is gone are ours to cancel ---------
+
+#[test]
+fn two_scans_from_one_process_do_not_cancel_each_other() {
+    // The eSCL bridge runs one scan() per Image Capture job on its own thread.
+    let (fake, rec) = live_like(FakeOptions {
+        wsd_create_delay_ms: 1_500,
+        ..FakeOptions::default()
+    });
+    let a = {
+        let rec = rec.clone();
+        std::thread::spawn(move || scan(&UreqTransport::default(), &rec, &platen(100)))
+    };
+    let b = {
+        let rec = rec.clone();
+        std::thread::spawn(move || scan(&UreqTransport::default(), &rec, &platen(100)))
+    };
+    assert!(a.join().unwrap().is_ok(), "first concurrent scan");
+    assert!(b.join().unwrap().is_ok(), "second concurrent scan");
+    assert!(fake.active_wsd_jobs().is_empty());
+}
+
+#[test]
+fn job_of_a_live_hp_m177_process_on_this_mac_is_not_cancelled() {
+    let mut other = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+    let owner = hp_m177::wsd::job_owner_for_pid(other.id());
+    let (fake, rec) = live_like(FakeOptions {
+        pending_wsd_jobs: vec![owner.clone()],
+        ..FakeOptions::default()
+    });
+    let out = hp_m177()
+        .env("HP_M177_HOME", home_with(&rec))
+        .arg("release")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(fake.active_wsd_jobs().len(), 1, "a running scan must survive `release`");
+    let _ = other.kill();
+    let _ = other.wait();
+    let out = hp_m177()
+        .env("HP_M177_HOME", home_with(&rec))
+        .arg("release")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(
+        fake.active_wsd_jobs().is_empty(),
+        "once its process is gone the job is ours to clear"
+    );
+}
+
+#[test]
+fn adf_job_is_closed_after_a_successful_scan() {
+    // Live: an ADF job keeps the remaining pages until NoImagesAvailable or
+    // CancelJob, so other computers stay blocked unless we close it.
+    let (fake, rec) = live_like(FakeOptions {
+        paper_in_adf: true,
+        ..FakeOptions::default()
+    });
+    let req = ScanRequest {
+        source: ScanSource::Adf,
+        ..platen(100)
+    };
+    let out = scan(&UreqTransport::default(), &rec, &req).expect("ADF scan");
+    assert!(imagefmt::is_jpeg(&out.bytes));
+    assert!(fake.active_wsd_jobs().is_empty(), "{:?}", fake.active_wsd_jobs());
+}
+
+#[test]
+fn busy_scanner_is_reported_once_not_waited_out_twice() {
+    let (_fake, rec) = live_like(FakeOptions {
+        pending_wsd_jobs: vec!["OFFICE-PC".into()],
+        ..FakeOptions::default()
+    });
+    let started = Instant::now();
+    let err = scan(&UreqTransport::default(), &rec, &platen(300)).unwrap_err();
+    assert!(matches!(err, hp_m177::Error::ScannerBusy(_)), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(45), "{:?}", started.elapsed());
 }

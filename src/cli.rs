@@ -200,8 +200,8 @@ pub fn run(cli: Cli, store: &mut Store, transport: &dyn Transport, out: &mut dyn
                 Some(id) => store.get(&id)?,
                 None => store.default_device()?,
             };
-            scan::release_own_jobs(transport, &rec);
-            writeln!(out, "Released hp-m177 jobs on {}", rec.host)?;
+            let n = scan::release_own_jobs(transport, &rec);
+            writeln!(out, "Cancelled {n} abandoned hp-m177 job(s) on {}", rec.host)?;
             Ok(0)
         }
         Command::Probe {
