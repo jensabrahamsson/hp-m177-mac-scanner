@@ -120,6 +120,77 @@ fn appkit_gui_exists_and_invokes_cli() {
 }
 
 #[test]
+fn appkit_gui_streams_progress_and_can_cancel() {
+    let swift = include_str!("../gui/HP-M177-Scan.swift");
+    assert!(
+        swift.contains("\"--progress\"") && swift.contains("\"progress: \"") && swift.contains("availableData"),
+        "window must pass --progress and read stderr while the scan runs, not after it exits"
+    );
+    for phase in ["connecting", "waiting-for-other-job", "warming-up", "scanning", "saving"] {
+        assert!(
+            swift.contains(&format!("case \"{phase}\":")),
+            "status must have plain words for the `{phase}` phase"
+        );
+    }
+    assert!(
+        swift.contains("phaseStart") && swift.contains("StatusView") && swift.contains("progressValue"),
+        "long phases must show elapsed seconds and a progress bar"
+    );
+    assert!(
+        swift.contains("about 40 s"),
+        "the resolution choice must say that 600 dpi takes about 40 seconds"
+    );
+    assert!(
+        {
+            let idx = swift.find("func cancelScan").expect("cancelScan");
+            swift[idx..idx + 700].contains("terminate()")
+        } && swift.contains("spawnHp([\"release\"])")
+            && swift.contains("\"Cancelled.\""),
+        "Cancel must terminate the scan, run `hp-m177 release`, and end in a calm Cancelled state"
+    );
+    assert!(
+        {
+            let idx = swift.find("func layoutStatusActions").expect("layoutStatusActions");
+            let body = &swift[idx..idx + 1400];
+            body.contains("app.canCancel") && body.contains("isHidden = true")
+        },
+        "Cancel must be visible only while a command runs"
+    );
+    assert!(
+        {
+            let idx = swift.find("func applicationWillTerminate").expect("applicationWillTerminate");
+            swift[idx..idx + 700].contains("\"release\"")
+        },
+        "quitting mid-scan must release the job too"
+    );
+    assert!(
+        swift.contains("the scanner is busy with another job")
+            && swift.contains("The printer is busy with another job.")
+            && swift.contains("friendlyFailure"),
+        "a busy scanner must read as plain words, not a protocol dump"
+    );
+    assert!(
+        swift.contains("Show in Finder")
+            && swift.contains("activateFileViewerSelecting")
+            && swift.contains("openLastScan"),
+        "a finished scan must offer Show in Finder and Open"
+    );
+    assert!(
+        swift.contains("menuItem(\"Scan\", #selector(runScan), \"r\")")
+            && swift.contains("menuItem(\"Cancel\", #selector(cancelScan), \".\")")
+            && swift.contains("keyCode == 36"),
+        "Scan must be on Cmd-R and Return, Cancel on Cmd-period"
+    );
+    assert!(
+        swift.contains("NSImage(systemSymbolName:")
+            && swift.contains("labelColor")
+            && swift.contains("windowBackgroundColor")
+            && !swift.contains("backgroundColor = NSColor.white"),
+        "window must use SF Symbols and semantic colors so dark mode works"
+    );
+}
+
+#[test]
 fn app_icon_is_declared_and_present() {
     let icns = std::path::Path::new("gui/AppIcon.icns");
     assert!(icns.is_file(), "gui/AppIcon.icns missing");

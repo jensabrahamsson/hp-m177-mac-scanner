@@ -54,7 +54,7 @@ answers; otherwise the saved job protocol is WSD (`dib`). `scan` talks SOAP
 on timeout, a SOAP fault (Error 4 / Error 13), or an empty image.
 PDF and TIFF are built locally. Default `--output` is
 `~/Documents/scan-<timestamp>.<ext>`. CLI default DPI is **300**; the
-AppKit window defaults to **100**.
+AppKit window also defaults to **300** (its Preview is always 100).
 
 `--progress` prints one `progress: <phase>` line on stderr per phase:
 `connecting`, `waiting-for-other-job`, `warming-up` (the MFP warms its lamp
@@ -119,16 +119,25 @@ Spotlight name: **HP Color LaserJet Pro MFP M177fw Scanner**.
 
 The window title is **HP Color LaserJet Pro MFP M177fw Scanner** (version
 **0.3.0**). Use **Discover**, **Add Scanner**, **Preview**, **Scan All**, and
-**Scan** (or the **Scan** menu). **Scan All** is a full-page scan with no
-preview. Source / color / DPI / format are dropdown menus. Files go to
-`~/Documents/scan-<unix>.<ext>` (GUI default **100 dpi**). After Preview,
-drag a rectangle to crop; Scan clears the overlay. **Add Scanner to macOS**
+**Scan** (or the **Scan** menu). **Scan** (Return or ⌘R) scans the whole
+page, or the rectangle dragged on a Preview (the button then reads **Scan
+Selection**; Escape drops the rectangle). **Scan All** is always a full-page
+scan with no preview. Source / color / resolution / format are dropdown
+menus. Files go to `~/Documents/scan-<unix>.<ext>` (GUI default **300 dpi**;
+600 dpi takes about 40 seconds). While a scan runs the window passes
+`--progress` to `hp-m177 scan` and shows each phase in plain words with
+elapsed seconds and a progress bar; **Cancel** (⌘.) terminates the scan and
+runs `hp-m177 release` so the scanner is not left holding the job. After a
+scan the page is shown with **Show in Finder** and **Open**.
+**Add Scanner to macOS**
 starts bundled `hp-m177-bridge` on port 8087, advertises `_uscan._tcp` as
 **HP Color LaserJet Pro MFP M177fw Scanner**, and opens Image Capture so
 Preview and other apps can scan. Image Capture’s destination popup can
 send the scan to this app. Failed status lines are
-red; waiting lines such as **Looking for scanners…** blink until the
-command returns. CLI dumps stay in the hideable log. The empty preview pane shows a
+red and in plain words (a busy scanner reads "The printer is busy with
+another job. Try again in a moment."); waiting lines such as **Looking for
+scanners…** blink until the command returns. CLI dumps stay in the hideable
+log. The empty preview pane shows a
 flatbed scanner. **View → Show Log** (⌘L) or the Show Log control toggles
 `hp-m177` command output (off by default). **About** shows the version;
 **Help** explains the flow; **Quit** (⌘Q) exits. **Add Printer if Missing**
@@ -143,6 +152,7 @@ hp-m177-gui --smoke --host HOST --output FILE
 hp-m177-gui --layout-check
 hp-m177-native-gui --smoke --host HOST --output FILE
 hp-m177-native-gui --button-smoke --host HOST --output FILE
+hp-m177-native-gui --appearance dark   # or light; for screenshots
 ```
 
 `--layout-check` prints Host/Preview/Scan frames, rasterizes the action bar,
