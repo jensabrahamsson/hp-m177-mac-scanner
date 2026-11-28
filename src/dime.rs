@@ -262,4 +262,16 @@ mod tests {
         let got = extract_image(&body).unwrap();
         assert_eq!(got, first, "only the first CF-clear image record");
     }
+
+    #[test]
+    fn malformed_dime_is_a_protocol_error_not_a_panic() {
+        let msg = |b: &[u8]| decode(b).unwrap_err().to_string();
+        assert!(msg(b"hello").contains("truncated DIME header"));
+        assert!(msg(&[0x10; 12]).contains("unsupported DIME version 2"));
+        assert!(msg(b"").contains("no records"));
+        let good = encode(&[DimeRecord::media("image/jpeg", vec![0xff, 0xd8, 1, 2, 3])]);
+        assert!(msg(&good[..good.len() - 4]).contains("truncated DIME record payload"));
+        // Payload present, its 4-byte padding cut off.
+        assert!(msg(&good[..good.len() - 1]).contains("truncated DIME padding"));
+    }
 }

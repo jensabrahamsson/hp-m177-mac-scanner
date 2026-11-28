@@ -24,6 +24,21 @@ const WSD_CREATE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long another computer's job may hold the scanner before we give up.
 const WSD_BUSY_DEADLINE: Duration = Duration::from_secs(30);
 const WSD_BUSY_POLL: Duration = Duration::from_secs(1);
+
+#[cfg(test)]
+thread_local! {
+    /// Unit tests shorten the busy deadline so the give-up path runs in
+    /// about a second instead of 30.
+    static TEST_BUSY_DEADLINE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+fn wsd_busy_deadline() -> Duration {
+    #[cfg(test)]
+    if let Some(d) = TEST_BUSY_DEADLINE.with(|c| c.get()) {
+        return d;
+    }
+    WSD_BUSY_DEADLINE
+}
 const WSD_JOB_ADMIN_TIMEOUT: Duration = Duration::from_secs(5);
 const SOAP_BUSY_RETRIES: u32 = 3;
 const SOAP_BUSY_WAIT: Duration = Duration::from_millis(800);
@@ -705,7 +720,7 @@ fn wsd_create_when_free(
         };
         if let Some(other) = foreign {
             report(Progress::WaitingForOtherJob);
-            if busy_since.elapsed() >= WSD_BUSY_DEADLINE {
+            if busy_since.elapsed() >= wsd_busy_deadline() {
                 return Err(Error::ScannerBusy(format!("job {other} is still pending")));
             }
             thread::sleep(WSD_BUSY_POLL);
@@ -725,7 +740,7 @@ fn wsd_create_when_free(
         };
         if wsd::is_not_accepting_jobs(&answer) {
             report(Progress::WaitingForOtherJob);
-            if busy_since.elapsed() >= WSD_BUSY_DEADLINE {
+            if busy_since.elapsed() >= wsd_busy_deadline() {
                 return Err(Error::ScannerBusy("the scanner is not accepting jobs".into()));
             }
             thread::sleep(WSD_BUSY_POLL);
@@ -870,6 +885,86 @@ mod tests {
         assert!(WSD_CREATE_TIMEOUT >= Duration::from_secs(30));
         assert!(wsd_retrieve_timeout(300) <= Duration::from_secs(90));
         assert!(wsd_retrieve_timeout(600) >= Duration::from_secs(120));
+    }
+
+    #[test]
+    fn wsd_retrieve_timeout_grows_with_resolution() {
+        assert_eq!(wsd_retrieve_timeout(75), Duration::from_secs(60));
+        assert_eq!(wsd_retrieve_timeout(300), Duration::from_secs(60));
+        assert_eq!(wsd_retrieve_timeout(301), Duration::from_secs(180));
+        assert_eq!(wsd_retrieve_timeout(600), Duration::from_secs(180));
+        assert_eq!(wsd_retrieve_timeout(1200), Duration::from_secs(400));
+    }
+
+    #[test]
+    fn progress_tokens_are_stable() {
+        let all = [
+            Progress::Connecting,
+            Progress::WaitingForOtherJob,
+            Progress::WarmingUp,
+            Progress::Scanning,
+            Progress::Saving,
+        ];
+        let tokens: Vec<&str> = all.iter().map(|p| p.token()).collect();
+        assert_eq!(
+            tokens,
+            ["connecting", "waiting-for-other-job", "warming-up", "scanning", "saving"]
+        );
+    }
+
+    #[test]
+    fn only_protocol_trouble_falls_back_to_wsd() {
+        assert!(!should_fallback_to_wsd(&Error::AdfEmpty));
+        assert!(!should_fallback_to_wsd(&Error::InvalidRequest("dpi".into())));
+        assert!(!should_fallback_to_wsd(&Error::ScannerBusy("job 1".into())));
+        assert!(!should_fallback_to_wsd(&Error::protocol("payload is not an image")));
+        assert!(should_fallback_to_wsd(&Error::protocol("SOAP-ENV:Sender: Error 4")));
+        assert!(should_fallback_to_wsd(&Error::Timeout(Duration::from_secs(1))));
+        assert!(!should_fallback_from_escl(&Error::ScannerBusy("job 1".into())));
+        assert!(should_fallback_from_escl(&Error::msg("eSCL NextDocument failed")));
+    }
+
+    /// Live: the MFP's own copy job refuses WSD jobs without listing one.
+    /// Past the deadline the user gets "busy", having been told we wait.
+    #[test]
+    fn wsd_refusing_jobs_past_the_deadline_is_scanner_busy() {
+        let fake = FakeDevice::start_with(FakeOptions {
+            wsd_not_accepting_creates: u32::MAX,
+            ..FakeOptions::default()
+        })
+        .unwrap();
+        let rec = DeviceRecord {
+            id: "busy".into(),
+            name: "M177fw".into(),
+            host: fake.host(),
+            job: JobProtocol::Wsd { port: fake.port() },
+            has_escl_caps: true,
+            has_platen: true,
+            has_adf: true,
+            uuid: None,
+        };
+        let req = ScanRequest {
+            source: ScanSource::Platen,
+            color: ColorMode::Color,
+            dpi: 100,
+            format: OutputFormat::Jpeg,
+            output: None,
+            region: None,
+        };
+        TEST_BUSY_DEADLINE.with(|c| c.set(Some(Duration::from_millis(1500))));
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        let started = Instant::now();
+        let result = scan_with_progress(&UreqTransport::default(), &rec, &req, move |p| {
+            sink.borrow_mut().push(p)
+        });
+        TEST_BUSY_DEADLINE.with(|c| c.set(None));
+        let err = result.unwrap_err();
+        assert!(matches!(err, Error::ScannerBusy(_)), "{err}");
+        assert!(err.to_string().contains("not accepting jobs"), "{err}");
+        assert!(seen.borrow().contains(&Progress::WaitingForOtherJob), "{:?}", seen.borrow());
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        assert!(fake.active_wsd_jobs().is_empty());
     }
 
     #[test]

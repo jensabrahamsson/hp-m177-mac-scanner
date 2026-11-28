@@ -25,6 +25,8 @@ pub struct FakeState {
     pub adf_pages_remaining: u32,
     pub paper_in_adf: bool,
     pub busy_creates_seen: u32,
+    pub wsd_refused_creates: u32,
+    pub wsd_faulted_retrieves: u32,
     pub retrieve_count: u32,
     /// WSD jobs the device still holds (created, not yet retrieved or cancelled).
     pub wsd_jobs: Vec<FakeWsdJob>,
@@ -161,6 +163,16 @@ pub struct FakeOptions {
     pub wsd_blocked_create_ms: u64,
     /// Jobs already pending when the fake starts, as `JobOriginatingUserName`s.
     pub pending_wsd_jobs: Vec<String>,
+    /// The first N WSD CreateScanJob calls are answered at once with
+    /// `ServerErrorNotAcceptingJobs` although `GetActiveJobs` lists nothing
+    /// (live: the MFP's own copy job or a front-panel scan holds the engine).
+    pub wsd_not_accepting_creates: u32,
+    /// The first N WSD RetrieveImage calls get an HTTP 500 server fault; the
+    /// job stays pending, so a retry can still fetch the image.
+    pub wsd_retrieve_faults: u32,
+    /// `false`: no WSD scan service on this port. Every `/scanner` request
+    /// gets the gSOAP fault the live SOAP port (8289) answers there.
+    pub wsd_service: bool,
 }
 
 impl Default for FakeOptions {
@@ -183,6 +195,9 @@ impl Default for FakeOptions {
             wsd_create_delay_ms: 0,
             wsd_blocked_create_ms: 10_000,
             pending_wsd_jobs: Vec::new(),
+            wsd_not_accepting_creates: 0,
+            wsd_retrieve_faults: 0,
+            wsd_service: true,
         }
     }
 }
@@ -206,7 +221,7 @@ fn run_server(server: Server, state: Arc<Mutex<FakeState>>, opts: FakeOptions) {
         let hang = (opts.hang_get_job_info && text.contains("GetJobInfo"))
             || (opts.hang_retrieve && text.contains("RetrieveImage") && !url.contains("/scanner") && !text.contains("wdp/scan"))
             || (opts.hang_wsd_retrieve && text.contains("RetrieveImage") && (url.contains("/scanner") || text.contains("wdp/scan")));
-        let is_wsd = url.contains("/scanner") || text.contains("wdp/scan");
+        let is_wsd = (url.contains("/scanner") || text.contains("wdp/scan")) && opts.wsd_service;
         let delayed_wsd = if is_wsd && text.contains("CreateScanJob") {
             wsd_create_admission(&state, &opts, &text)
         } else {
@@ -280,6 +295,9 @@ fn handle(
     opts: &FakeOptions,
 ) -> (u16, String, Vec<u8>) {
     if url.contains("/scanner") || body.contains("wdp/scan") {
+        if !opts.wsd_service {
+            return (500, "application/soap+xml; charset=utf-8".into(), gsoap_fault("Error 8"));
+        }
         return handle_wsd(url, body, state, opts);
     }
     if url.starts_with("/eSCL/ScannerCapabilities") && *method == Method::Get {
@@ -498,7 +516,7 @@ fn handle_wsd(
     url: &str,
     body: &str,
     state: &Arc<Mutex<FakeState>>,
-    _opts: &FakeOptions,
+    opts: &FakeOptions,
 ) -> (u16, String, Vec<u8>) {
     if body.contains("GetActiveJobs") {
         let st = state.lock().unwrap();
@@ -546,8 +564,14 @@ fn handle_wsd(
                     br#"<?xml version="1.0"?><SOAP-ENV:Envelope xmlns:SOAP-ENV="http://www.w3.org/2003/05/soap-envelope"><SOAP-ENV:Body><SOAP-ENV:Fault><SOAP-ENV:Code><SOAP-ENV:Value>SOAP-ENV:Sender</SOAP-ENV:Value><SOAP-ENV:Subcode><SOAP-ENV:Value>wscn:ClientErrorJobIdNotFound</SOAP-ENV:Value></SOAP-ENV:Subcode></SOAP-ENV:Code></SOAP-ENV:Fault></SOAP-ENV:Body></SOAP-ENV:Envelope>"#.to_vec(),
                 );
             };
+            if st.wsd_faulted_retrieves < opts.wsd_retrieve_faults {
+                st.wsd_faulted_retrieves += 1;
+                return (500, "application/soap+xml; charset=utf-8".into(), gsoap_fault("ServerErrorInternalError"));
+            }
+            let paper = st.paper_in_adf;
             let job = &mut st.wsd_jobs[pos];
-            if job.adf && job.pages_sent >= 1 {
+            // Live: an ADF job with nothing in the feeder has no first page.
+            if job.adf && (job.pages_sent >= 1 || !paper) {
                 st.wsd_jobs.remove(pos);
                 return (
                     500,
@@ -668,6 +692,10 @@ fn wsd_create_admission(
     st.last_wsd_create_xml = body.to_string();
     st.last_create_job_xml = body.to_string();
     st.create_job_bodies.push(body.to_string());
+    if st.wsd_refused_creates < opts.wsd_not_accepting_creates {
+        st.wsd_refused_creates += 1;
+        return Some((std::time::Duration::ZERO, WsdAdmission::NotAccepting));
+    }
     if !st.wsd_jobs.is_empty() {
         return Some((
             std::time::Duration::from_millis(opts.wsd_blocked_create_ms),
@@ -705,6 +733,14 @@ fn wsd_not_accepting() -> (u16, String, Vec<u8>) {
         "application/soap+xml; charset=utf-8".into(),
         include_bytes!("../fixtures/live/wsd-CreateScanJob-NotAcceptingJobs.xml").to_vec(),
     )
+}
+
+/// SOAP 1.2 fault with `reason` as its text, in the firmware's layout.
+fn gsoap_fault(reason: &str) -> Vec<u8> {
+    format!(
+        r#"<?xml version="1.0"?><SOAP-ENV:Envelope xmlns:SOAP-ENV="http://www.w3.org/2003/05/soap-envelope"><SOAP-ENV:Body><SOAP-ENV:Fault><SOAP-ENV:Code><SOAP-ENV:Value>SOAP-ENV:Receiver</SOAP-ENV:Value></SOAP-ENV:Code><SOAP-ENV:Reason><SOAP-ENV:Text>{reason}</SOAP-ENV:Text></SOAP-ENV:Reason></SOAP-ENV:Fault></SOAP-ENV:Body></SOAP-ENV:Envelope>"#
+    )
+    .into_bytes()
 }
 
 fn preview(s: &str) -> String {
