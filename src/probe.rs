@@ -178,6 +178,189 @@ mod tests {
         }
     }
 
+    use crate::transport::{FnTransport, HttpRequest, HttpResponse};
+
+    const LIVE_CAPS: &str = include_str!("../fixtures/live/escl-ScannerCapabilities.xml");
+    const LIVE_SOAP: &str = include_str!("../fixtures/live/soap-GetScannerElements.xml");
+    const LIVE_WSD: &str = include_str!("../fixtures/live/wsd-GetActiveJobs-empty.xml");
+
+    fn ok(body: &str) -> Result<HttpResponse> {
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: body.as_bytes().to_vec(),
+        })
+    }
+
+    fn http_err(req: &HttpRequest, status: u16, detail: &str) -> Result<HttpResponse> {
+        Err(Error::Http {
+            status,
+            url: req.url.clone(),
+            detail: detail.into(),
+        })
+    }
+
+    fn refused(req: &HttpRequest) -> Result<HttpResponse> {
+        Err(Error::Transport {
+            url: req.url.clone(),
+            detail: "connection refused".into(),
+        })
+    }
+
+    fn is_wsd(req: &HttpRequest) -> bool {
+        req.url.ends_with("/scanner")
+    }
+
+    fn is_soap(req: &HttpRequest) -> bool {
+        req.method == crate::transport::Method::Post && !is_wsd(req)
+    }
+
+    #[test]
+    fn probe_host_uses_default_ports_and_strips_scheme() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let t = FnTransport {
+            f: |req: HttpRequest| {
+                seen.lock().unwrap().push(req.url.clone());
+                refused(&req)
+            },
+        };
+        let p = probe_host(&t, " http://10.9.8.7/ignored/path ").unwrap();
+        assert_eq!(p.host, "10.9.8.7");
+        assert_eq!(p.name, PRODUCT_NAME, "nothing answered: fall back to the product name");
+        assert_eq!(p.preferred, None);
+        assert!(p.soap.is_none() && !p.escl_caps && !p.escl_jobs);
+        let seen = seen.lock().unwrap();
+        assert!(seen.contains(&"http://10.9.8.7:80/eSCL/ScannerCapabilities".to_string()));
+        assert!(seen.contains(&"http://10.9.8.7:8080/eSCL/ScannerCapabilities".to_string()));
+        assert!(seen.contains(&"http://10.9.8.7:8289/".to_string()));
+        assert!(seen.contains(&"http://10.9.8.7:3911/scanner".to_string()));
+        assert!(p.clone().into_device().is_err());
+    }
+
+    #[test]
+    fn native_escl_jobs_win_over_soap() {
+        let t = FnTransport {
+            f: |req: HttpRequest| {
+                if req.url.ends_with("/eSCL/ScannerCapabilities") {
+                    ok(LIVE_CAPS)
+                } else if req.url.ends_with("/eSCL/ScanJobs") {
+                    // Some firmware answers GET ScanJobs with 405: jobs exist.
+                    http_err(&req, 405, "method not allowed")
+                } else if is_soap(&req) {
+                    ok(LIVE_SOAP)
+                } else {
+                    refused(&req)
+                }
+            },
+        };
+        let p = probe_host_ports(&t, "h", 8289, 8080).unwrap();
+        assert!(p.escl_caps && p.escl_jobs);
+        assert_eq!(p.preferred, Some(JobProtocol::Escl { port: 8080 }));
+        assert!(p.name.contains("M177fw"), "{}", p.name);
+    }
+
+    #[test]
+    fn escl_jobs_probe_reads_status_and_transport_failures() {
+        for (answer, expect) in [(200u16, true), (404, false)] {
+            let t = FnTransport {
+                f: move |req: HttpRequest| {
+                    if req.url.ends_with("/eSCL/ScanJobs") {
+                        Ok(HttpResponse {
+                            status: answer,
+                            headers: vec![],
+                            body: vec![],
+                        })
+                    } else {
+                        refused(&req)
+                    }
+                },
+            };
+            assert_eq!(escl_jobs_available(&t, "h", 80), expect, "status {answer}");
+        }
+        let t = FnTransport { f: |req: HttpRequest| http_err(&req, 404, "") };
+        assert!(!escl_jobs_available(&t, "h", 80));
+        let t = FnTransport { f: |req: HttpRequest| refused(&req) };
+        assert!(!escl_jobs_available(&t, "h", 80));
+    }
+
+    #[test]
+    fn soap_fault_bodies_still_yield_caps_and_wsd_faults_mean_alive() {
+        // gSOAP answers with HTTP 500 but a full ScanElements body; the WSD
+        // service is alive when it answers with a SOAP Fault.
+        let soap_with_model = LIVE_SOAP.replace(
+            "<ModelNumber>juntest123</ModelNumber>",
+            "<MakeAndModel>HP LaserJet Pro MFP M176n</MakeAndModel>",
+        );
+        let t = FnTransport {
+            f: move |req: HttpRequest| {
+                if is_wsd(&req) {
+                    http_err(&req, 500, LIVE_WSD)
+                } else if is_soap(&req) {
+                    http_err(&req, 500, &soap_with_model)
+                } else {
+                    http_err(&req, 404, "")
+                }
+            },
+        };
+        let p = probe_host_ports(&t, "h", 9000, 80).unwrap();
+        assert!(!p.escl_caps);
+        assert_eq!(p.name, "HP LaserJet Pro MFP M176n", "SOAP MakeAndModel names the device");
+        assert_eq!(p.preferred, Some(JobProtocol::Soap { port: 9000 }));
+        assert!(wsd_alive(&t, "h", 3911));
+    }
+
+    #[test]
+    fn wsd_only_and_caps_only_hosts_pick_wsd() {
+        // SOAP is wedged, WSD answers on 3911.
+        let t = FnTransport {
+            f: |req: HttpRequest| {
+                if is_wsd(&req) && req.url.contains(":3911/") {
+                    ok(LIVE_WSD)
+                } else if req.url.ends_with("/eSCL/ScannerCapabilities") {
+                    ok("<html>not caps</html>")
+                } else {
+                    refused(&req)
+                }
+            },
+        };
+        let p = probe_host_ports(&t, "h", 8289, 80).unwrap();
+        assert!(!p.escl_caps, "non-caps 200 body is not capabilities");
+        assert_eq!(p.preferred, Some(JobProtocol::Wsd { port: 3911 }));
+
+        // Only eSCL capabilities answer: still try WSD on its default port.
+        let t = FnTransport {
+            f: |req: HttpRequest| {
+                if req.url.ends_with("/eSCL/ScannerCapabilities") && req.url.contains(":80/") {
+                    ok(LIVE_CAPS)
+                } else if req.url.ends_with("/eSCL/ScannerCapabilities") {
+                    Ok(HttpResponse {
+                        status: 404,
+                        headers: vec![],
+                        body: vec![],
+                    })
+                } else {
+                    refused(&req)
+                }
+            },
+        };
+        let p = probe_host_ports(&t, "h", 8289, 9999).unwrap();
+        assert!(p.escl_caps && !p.escl_jobs);
+        assert_eq!(p.preferred, Some(JobProtocol::Wsd { port: DEFAULT_WSD_PORT }));
+    }
+
+    #[test]
+    fn split_host_port_accepts_urls_and_bare_hosts() {
+        assert_eq!(split_host_port("10.0.0.5", 8289), ("10.0.0.5".into(), 8289));
+        assert_eq!(split_host_port("10.0.0.5:9100", 8289), ("10.0.0.5".into(), 9100));
+        assert_eq!(
+            split_host_port("http://printer.local:3911/scanner", 1),
+            ("printer.local".into(), 3911)
+        );
+        assert_eq!(split_host_port("https://printer.local/", 1), ("printer.local".into(), 1));
+        assert_eq!(split_host_port("host:notaport", 7), ("host:notaport".into(), 7));
+        assert_eq!(split_host_port("  host  ", 7), ("host".into(), 7));
+    }
+
     #[test]
     fn soap_only_fake_does_not_take_juntest_model_number() {
         use crate::fake::FakeOptions;

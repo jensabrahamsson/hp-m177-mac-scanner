@@ -57,19 +57,10 @@ fn current_queues() -> Result<Vec<QueueInfo>> {
         Err(_) => return Ok(Vec::new()),
     };
     let text = String::from_utf8_lossy(&out.stdout);
-    let mut queues = Vec::new();
-    for line in text.lines() {
-        // device for NAME: URI
-        if let Some(rest) = line.strip_prefix("device for ") {
-            if let Some((name, uri)) = rest.split_once(':') {
-                queues.push(QueueInfo {
-                    name: name.trim().to_string(),
-                    uri: uri.trim().to_string(),
-                });
-            }
-        }
-    }
-    Ok(queues)
+    Ok(parse_lpstat_v(&text)
+        .into_iter()
+        .map(|(name, uri)| QueueInfo { name, uri })
+        .collect())
 }
 
 fn looks_like_m177(q: &QueueInfo) -> bool {
@@ -79,7 +70,7 @@ fn looks_like_m177(q: &QueueInfo) -> bool {
         || blob.contains("color_laserjet_pro_mfp_m177")
 }
 
-/// Test helper: parse `lpstat -v` text without spawning.
+/// Parse `lpstat -v` text (`device for NAME: URI`) into (name, uri) pairs.
 pub fn parse_lpstat_v(text: &str) -> Vec<(String, String)> {
     let mut queues = Vec::new();
     for line in text.lines() {
@@ -106,5 +97,34 @@ mod tests {
             uri: qs[0].1.clone(),
         };
         assert!(looks_like_m177(&q));
+    }
+
+    fn queue(name: &str, uri: &str) -> QueueInfo {
+        QueueInfo {
+            name: name.into(),
+            uri: uri.into(),
+        }
+    }
+
+    #[test]
+    fn lpstat_parser_skips_other_lines_and_keeps_uri_colons() {
+        let text = "\
+system default destination: Office\n\
+device for Office: ipp://10.0.0.3:631/ipp/print\n\
+device for Broken\n\
+scheduler is running\n";
+        assert_eq!(
+            parse_lpstat_v(text),
+            [("Office".to_string(), "ipp://10.0.0.3:631/ipp/print".to_string())]
+        );
+        assert!(parse_lpstat_v("").is_empty());
+    }
+
+    #[test]
+    fn m177_queue_is_recognised_by_name_uri_or_bonjour_suffix() {
+        assert!(looks_like_m177(&queue("Office", "ipp://NPI26BA77.local/ipp/print")));
+        assert!(looks_like_m177(&queue("hp_color_laserjet_pro_mfp_m177fw_2", "usb://x")));
+        assert!(looks_like_m177(&queue("Lab", "dnssd://HP%20M177fw._ipp._tcp.local./")));
+        assert!(!looks_like_m177(&queue("Office", "ipp://10.0.0.3/ipp/print")));
     }
 }
