@@ -38,7 +38,7 @@ Installs CLI tools to `~/.cargo/bin` and the app bundle to
 | `src/wsd.rs` | Microsoft WSD Scan on TCP 3911 (`dib` / BMP) |
 | `src/escl.rs` / `src/facade.rs` | Local AirScan surface |
 | `src/fake.rs` | Protocol-accurate SOAP/DIME + WSD `/scanner` stand-in for tests |
-| `gui/HP-M177-Scan.swift` | AppKit window (`ChromeButton` subviews; NSButton cells do not paint). **Scan All**; Source/Color/DPI/Format dropdowns; blinking wait status; Ready / Preview-ready copy. Hideable log; red error status; empty-preview scanner art; **Add Scanner to macOS** starts `hp-m177-bridge`. About/Help/Quit. Click-free: `--exec`, `--layout-check`, `--button-smoke` |
+| `gui/HP-M177-Scan.swift` | AppKit window (`ChromeButton` subviews; NSButton cells do not paint; semantic colors for light/dark). Top bar: Preview, **Scan All**, primary **Scan**; left column: scanner address and Source/Color/Resolution/Format dropdowns. Live status from `scan --progress` (phase in plain words, elapsed seconds, progress bar, blinking wait status); **Cancel** terminates the scan and runs `hp-m177 release`; Show in Finder / Open after a scan; Ready / Preview-ready copy. Hideable log; red error status in plain words; empty-preview scanner art; **Add Scanner to macOS** starts `hp-m177-bridge`. About/Help/Quit. Click-free: `--exec`, `--layout-check`, `--button-smoke` |
 | `tests/` | Integration tests that launch shipped binaries |
 
 ## Rules of change

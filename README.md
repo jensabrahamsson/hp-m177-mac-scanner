@@ -112,20 +112,29 @@ hp-m177-gui
 ```
 
 The window title is **HP Color LaserJet Pro MFP M177fw Scanner** version
-**0.3.0**. **Discover**, **Add Scanner**, **Preview**, **Scan All**, and
-**Scan** sit along the top (drawn as window subviews; stock `NSButton` cells
-do not appear here). **Scan All** scans the whole page with no preview.
-**Scan** uses a crop rectangle if you dragged one after Preview. Source /
-color / DPI / format are dropdown menus. Files default to
-`~/Documents/scan-<timestamp>.<ext>` at **100 dpi**. Drag a rectangle on
-Preview to crop; Scan clears the overlay. **Add Scanner to macOS** starts the
+**0.3.0**. **Preview**, **Scan All**, and the primary **Scan** button sit
+along the top; **Add Scanner**, **Discover**, and the settings live in the
+left column (all drawn as window subviews; stock `NSButton` cells do not
+appear here). **Scan** (Return or ⌘R) scans the whole page, or the crop
+rectangle if you dragged one after Preview. **Scan All** always scans the
+whole page. Source / color / resolution / format are dropdown menus. Files
+default to `~/Documents/scan-<timestamp>.<ext>` at **300 dpi** (600 dpi takes
+about 40 seconds). **Add Scanner to macOS** starts the
 bundled `hp-m177-bridge` and advertises `_uscan._tcp` so Image Capture lists
 **HP Color LaserJet Pro MFP M177fw Scanner**. Preview and other apps can
 use the same scanner.
-**View → Show Log** (or the Show Log control) reveals `hp-m177` output,
-hidden by default. Waiting status lines blink; failed status lines are red. The empty preview pane shows
-a flatbed scanner. The app menu has **About**, **Version**, **Quit**, and
-**Help**. The Dock icon is a lid-open flatbed scanner.
+
+While a scan runs, the status line under the preview says what the scanner
+is doing (connecting, waiting for another job, warming up, scanning with
+elapsed seconds, saving) next to a progress bar, and **Cancel** (⌘.) stops
+the scan and releases the job so the scanner is free again. After a scan
+the page is shown with **Show in Finder** and **Open**. Failed status lines
+are red and in plain words ("The printer is busy with another job.");
+**View → Show Log** (or the Show Log control) reveals the raw `hp-m177`
+output, hidden by default. The window follows light and dark appearance. The
+empty preview pane shows a flatbed scanner. The app menu has **About**,
+**Version**, **Quit**, and **Help**. The Dock icon is a lid-open flatbed
+scanner.
 
 The same path is scriptable (no clicks):
 

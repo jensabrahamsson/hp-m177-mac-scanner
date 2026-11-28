@@ -331,5 +331,16 @@ fn appkit_button_smoke_add_preview_scan() {
         "button-smoke stdout: {}",
         String::from_utf8_lossy(&out.stdout)
     );
+    // The window's scan path streams `progress: <phase>` lines from stderr.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let phases = stdout
+        .split("phases=")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .unwrap_or("");
+    assert!(
+        phases.contains("connecting") && phases.contains("scanning") && phases.ends_with("saving"),
+        "button-smoke must see the scan phases in order: {stdout}"
+    );
     assert!(imagefmt::is_jpeg(&std::fs::read(&dest).unwrap()));
 }
