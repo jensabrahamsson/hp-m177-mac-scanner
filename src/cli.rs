@@ -333,7 +333,20 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
-    let cli = parse_from(args)?;
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        // `--help`, `help` and `--version` are answers, not errors.
+        Err(e)
+            if matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) =>
+        {
+            print!("{e}");
+            return Ok(0);
+        }
+        Err(e) => return Err(Error::msg(e.to_string())),
+    };
     let mut store = Store::from_env_or_default()?;
     let transport = UreqTransport::default();
     let mut stdout = std::io::stdout();
@@ -351,5 +364,41 @@ mod bind_tests {
         assert_eq!(bind_address(Some("0.0.0.0:9000"), 8090), "0.0.0.0:9000");
         assert_eq!(bind_address(Some("::1"), 8090), "[::1]:8090");
         assert_eq!(bind_address(Some("localhost"), 8090), "localhost:8090");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_from_applies_scan_defaults_and_reports_errors() {
+        let cli = parse_from(["hp-m177", "scan"]).unwrap();
+        match cli.cmd {
+            Command::Scan {
+                source,
+                color,
+                dpi,
+                format,
+                output,
+                device,
+                region,
+                progress,
+            } => {
+                assert_eq!((source.as_str(), color.as_str(), dpi), ("platen", "color", 300));
+                assert_eq!(format, "jpeg");
+                assert!(output.is_none() && device.is_none() && region.is_none() && !progress);
+            }
+            other => panic!("expected scan, got {other:?}"),
+        }
+        match parse_from(["hp-m177", "bridge"]).unwrap().cmd {
+            Command::Bridge { port, no_advertise, bind } => {
+                assert_eq!(port, DEFAULT_BRIDGE_PORT);
+                assert!(!no_advertise && bind.is_none());
+            }
+            other => panic!("expected bridge, got {other:?}"),
+        }
+        let err = parse_from(["hp-m177", "scan", "--dpi", "x"]).unwrap_err().to_string();
+        assert!(err.contains("invalid value 'x'"), "{err}");
     }
 }
