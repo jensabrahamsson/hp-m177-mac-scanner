@@ -38,6 +38,10 @@ pub struct FakeWsdJob {
     /// ADF jobs stay open after a page until NoImagesAvailable or CancelJob.
     pub adf: bool,
     pub pages_sent: u32,
+    /// `ColorProcessing` exactly as the ticket spelled it.
+    pub color: String,
+    /// `Resolution/Width` from the ticket.
+    pub dpi: u32,
 }
 
 #[derive(Clone)]
@@ -66,6 +70,8 @@ impl FakeDevice {
                     user: user.clone(),
                     adf: false,
                     pages_sent: 0,
+                    color: "RGB24".into(),
+                    dpi: 300,
                 })
                 .collect(),
             job_counter: 100,
@@ -531,7 +537,7 @@ fn handle_wsd(
     }
     if body.contains("RetrieveImage") {
         let id: u32 = first_text(body, "JobId").and_then(|s| s.parse().ok()).unwrap_or(0);
-        {
+        let bmp = {
             let mut st = state.lock().unwrap();
             let Some(pos) = st.wsd_jobs.iter().position(|j| j.id == id) else {
                 return (
@@ -550,11 +556,12 @@ fn handle_wsd(
                 );
             }
             job.pages_sent += 1;
+            let bmp = firmware_bmp(&job.color, job.dpi);
             if !job.adf {
                 st.wsd_jobs.remove(pos);
             }
-        }
-        let bmp = crate::imagefmt::solid_bmp_bgra(2, 2, 0, 0, 255);
+            bmp
+        };
         let mtom = crate::wsd::wrap_bmp_mtom(&bmp);
         return (
             200,
@@ -572,6 +579,74 @@ fn handle_wsd(
         "application/soap+xml; charset=utf-8".into(),
         xml.into_bytes(),
     )
+}
+
+fn resolution_width(body: &str) -> Option<u32> {
+    let res = body.split("Resolution>").nth(1)?;
+    first_text(res, "Width")?.trim().parse().ok()
+}
+
+/// A BMP shaped like the M177fw's WSD `dib` output (captured live): RGB24 is
+/// 32-bit top-down; Grayscale8 is 8-bit with a 256-entry gray palette;
+/// BlackAndWhite1 is 1-bit with a 2-entry palette although `biClrUsed` says
+/// 256. Any other ColorProcessing spelling (e.g. `GrayScale8`) silently gives
+/// the 1-bit form, and an unsupported resolution silently scans at 75 dpi.
+/// Pixel size is the effective dpi / 25 wide (75 dpi -> 3 px), so tests can
+/// tell which resolution the device really used.
+pub fn firmware_bmp(color: &str, dpi: u32) -> Vec<u8> {
+    let dpi = if [75, 150, 300, 600, 1200].contains(&dpi) { dpi } else { 75 };
+    let w = dpi / 25;
+    let h = w * 13 / 10;
+    let bits: u16 = match color {
+        "RGB24" => 32,
+        "Grayscale8" => 8,
+        _ => 1,
+    };
+    if bits == 32 {
+        return crate::imagefmt::solid_bmp_bgra(w, h, 40, 80, 200);
+    }
+    let pal_entries: u32 = if bits == 8 { 256 } else { 2 };
+    let row = ((w * bits as u32 + 31) / 32 * 4) as usize;
+    let pixel_bytes = row * h as usize;
+    let off = 14 + 40 + pal_entries * 4;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(off + pixel_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&off.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(-(h as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&bits.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&2952u32.to_le_bytes());
+    out.extend_from_slice(&2952u32.to_le_bytes());
+    out.extend_from_slice(&256u32.to_le_bytes());
+    out.extend_from_slice(&256u32.to_le_bytes());
+    if bits == 8 {
+        for i in 0..=255u8 {
+            out.extend_from_slice(&[i, i, i, 0]);
+        }
+    } else {
+        out.extend_from_slice(&[0, 0, 0, 0, 255, 255, 255, 0]);
+    }
+    // Left half dark, right half light, so a decoder that misplaces the
+    // pixel data produces a visibly different image.
+    for _ in 0..h {
+        let mut r = vec![0u8; row];
+        for x in 0..w as usize {
+            let light = x >= w as usize / 2;
+            if bits == 8 {
+                r[x] = if light { 0xe0 } else { 0x20 };
+            } else if light {
+                r[x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+        out.extend_from_slice(&r);
+    }
+    out
 }
 
 enum WsdAdmission {
@@ -607,6 +682,8 @@ fn wsd_create_admission(
         user: first_text(body, "JobOriginatingUserName").unwrap_or_default(),
         adf,
         pages_sent: 0,
+        color: first_text(body, "ColorProcessing").unwrap_or_default(),
+        dpi: resolution_width(body).unwrap_or(300),
     });
     st.adf_pages_remaining = if !adf || st.paper_in_adf { 1 } else { 0 };
     Some((

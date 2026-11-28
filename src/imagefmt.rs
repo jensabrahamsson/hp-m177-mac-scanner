@@ -280,11 +280,14 @@ fn parse_dib(info: &[u8], file: &[u8], pixel_off: usize) -> Result<(u32, u32, Ve
     } else {
         0
     };
+    // The M177fw writes biClrUsed = 256 even for a 1-bit page whose palette
+    // has two entries, so never read more than the bit depth allows.
     let pal_entries = if bits <= 8 {
+        let max = 1usize << bits;
         if colors_used == 0 {
-            1usize << bits
+            max
         } else {
-            colors_used
+            colors_used.min(max)
         }
     } else {
         0
@@ -350,8 +353,11 @@ fn parse_dib(info: &[u8], file: &[u8], pixel_off: usize) -> Result<(u32, u32, Ve
                     rgb[dst + 1] = row[i + 1];
                     rgb[dst + 2] = row[i];
                 }
-                8 => {
-                    let idx = row[x] as usize;
+                1 | 2 | 4 | 8 => {
+                    let per_byte = 8 / bits as usize;
+                    let byte = row[x / per_byte];
+                    let shift = 8 - bits as usize * (x % per_byte + 1);
+                    let idx = ((byte >> shift) & ((1u16 << bits) - 1) as u8) as usize;
                     let [r, g, b] = palette
                         .get(idx)
                         .copied()

@@ -45,6 +45,14 @@ func paintPrepare(_ v: NSView) {
 }
 
 /// Colors and symbols that follow light and dark appearance.
+/// Preview resolution. The M177fw scans 75/150/300/600/1200 dpi over WSD;
+/// 75 is the quickest and still sharper than the preview well.
+enum Preview {
+    /// Top-level `let`s in this script-style file start empty until their
+    /// line runs; a static is initialised on first use.
+    static let dpi = "75"
+}
+
 enum Theme {
     static func dynamic(light: NSColor, dark: NSColor) -> NSColor {
         NSColor(name: nil) { appearance in
@@ -542,7 +550,7 @@ struct ScanOption {
             ScanOption(value: "lineart", short: "Black & White", menu: "Black & White"),
         ],
         "dpi": [
-            ScanOption(value: "100", short: "100 dpi", menu: "100 dpi — draft, about 10 s"),
+            ScanOption(value: "150", short: "150 dpi", menu: "150 dpi — draft, about 10 s"),
             ScanOption(value: "300", short: "300 dpi", menu: "300 dpi — documents, about 10 s"),
             ScanOption(value: "600", short: "600 dpi", menu: "600 dpi — finest detail, about 40 s"),
         ],
@@ -1717,7 +1725,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let dest = output.isEmpty ? defaultDocumentsPath(ext: "jpg") : output
             return d.runHpStatus([
                 "scan", "--source", "platen", "--color", color,
-                "--dpi", "100", "--format", "jpeg", "--output", dest,
+                "--dpi", Preview.dpi, "--format", "jpeg", "--output", dest,
             ])
         case "add-printer":
             var args = ["add-printer"]
@@ -1768,7 +1776,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         case "discover": return "Looking for scanners…"
         case "add-printer": return "Checking print queue…"
         case "scan":
-            if args.contains("100") { return "Starting preview…" }
+            if args.contains(Preview.dpi) { return "Starting preview…" }
             return "Starting scan…"
         default: return "Working…"
         }
@@ -1912,7 +1920,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func resolutionHint() -> String {
         switch dpi {
-        case "100": return "100 dpi is a quick draft with small files. About 10 seconds."
+        case "150": return "150 dpi is a quick draft with small files. About 10 seconds."
         case "600": return "600 dpi captures the finest detail. A scan takes about 40 seconds."
         default: return "300 dpi suits most documents and photos. About 10 seconds."
         }
@@ -2015,7 +2023,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             "scan",
             "--source", "platen",
             "--color", color,
-            "--dpi", "100",
+            "--dpi", Preview.dpi,
             "--format", "jpeg",
             "--output", dest,
         ]) { [weak self] code, text in

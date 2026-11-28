@@ -87,10 +87,26 @@ pub fn transfer_get_xml(to: &str) -> String {
     envelope(to, ACTION_TRANSFER_GET, "")
 }
 
+/// Resolutions the M177fw offers over WSD (`PlatenResolutions`). Any other
+/// value is accepted but silently scanned at 75 dpi.
+pub const RESOLUTIONS: [u32; 5] = [75, 150, 300, 600, 1200];
+
+/// The lowest WSD resolution that is at least `dpi`, so a request never
+/// comes back coarser than asked for.
+pub fn resolution_for(dpi: u32) -> u32 {
+    RESOLUTIONS
+        .iter()
+        .copied()
+        .find(|&r| r >= dpi)
+        .unwrap_or(RESOLUTIONS[RESOLUTIONS.len() - 1])
+}
+
 pub fn create_scan_job_xml(to: &str, req: &ScanRequest) -> String {
     let source = req.source.soap_name();
-    let color = req.color.soap_name();
-    let dpi = req.dpi;
+    // WSD spells these like eSCL (`Grayscale8`, `BlackAndWhite1`). The SOAP
+    // spellings are accepted but ignored: the page comes back 1-bit.
+    let color = req.color.escl_name();
+    let dpi = resolution_for(req.dpi);
     let (media_w, media_h) = req.media_size();
     let region = req.region_or_full();
     let images = match req.source {

@@ -84,9 +84,22 @@ pub enum Command {
         port: u16,
         #[arg(long)]
         no_advertise: bool,
+        /// Address to listen on: a host (then `--port` applies) or `host:port`.
         #[arg(long)]
         bind: Option<String>,
     },
+}
+
+/// `--bind` may be a full `host:port` or just a host (then `--port` applies).
+fn bind_address(bind: Option<&str>, port: u16) -> String {
+    match bind {
+        None => format!("127.0.0.1:{port}"),
+        Some(b) if b.parse::<std::net::SocketAddr>().is_ok() => b.to_string(),
+        Some(b) => match b.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V6(v6)) => format!("[{v6}]:{port}"),
+            _ => format!("{b}:{port}"),
+        },
+    }
 }
 
 pub fn parse_from<I, T>(iter: I) -> Result<Cli>
@@ -251,7 +264,7 @@ pub fn run(cli: Cli, store: &mut Store, transport: &dyn Transport, out: &mut dyn
             no_advertise,
             bind,
         } => {
-            let bind = bind.unwrap_or_else(|| format!("127.0.0.1:{port}"));
+            let bind = bind_address(bind.as_deref(), port);
             let device = store.default_device().ok();
             let (instance, ty) = match &device {
                 Some(d) => (
@@ -325,4 +338,18 @@ where
     let transport = UreqTransport::default();
     let mut stdout = std::io::stdout();
     run(cli, &mut store, &transport, &mut stdout)
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::bind_address;
+
+    #[test]
+    fn bind_takes_a_host_alone_or_a_full_address() {
+        assert_eq!(bind_address(None, 8090), "127.0.0.1:8090");
+        assert_eq!(bind_address(Some("127.0.0.1"), 8090), "127.0.0.1:8090");
+        assert_eq!(bind_address(Some("0.0.0.0:9000"), 8090), "0.0.0.0:9000");
+        assert_eq!(bind_address(Some("::1"), 8090), "[::1]:8090");
+        assert_eq!(bind_address(Some("localhost"), 8090), "localhost:8090");
+    }
 }

@@ -241,3 +241,56 @@ fn busy_scanner_is_reported_once_not_waited_out_twice() {
     assert!(matches!(err, hp_m177::Error::ScannerBusy(_)), "{err}");
     assert!(started.elapsed() < Duration::from_secs(45), "{:?}", started.elapsed());
 }
+
+// ---- Ticket values the firmware actually honours (captured live) -----------
+
+fn scan_with(color: ColorMode, dpi: u32, format: OutputFormat) -> (FakeDevice, hp_m177::model::ScanOutput) {
+    let (fake, rec) = live_like(FakeOptions::default());
+    let req = ScanRequest {
+        color,
+        format,
+        ..platen(dpi)
+    };
+    let out = scan(&UreqTransport::default(), &rec, &req).expect("scan");
+    (fake, out)
+}
+
+fn ticket_value(xml: &str, tag: &str) -> String {
+    let open = format!("{tag}>");
+    let rest = xml.split(&open).nth(1).unwrap_or_default();
+    rest.split('<').next().unwrap_or_default().to_string()
+}
+
+#[test]
+fn gray_scan_asks_for_grayscale8_and_comes_back_gray() {
+    // Live: `GrayScale8` (SOAP spelling) is ignored by WSD and yields a 1-bit page.
+    let (fake, out) = scan_with(ColorMode::Gray, 300, OutputFormat::Jpeg);
+    assert_eq!(ticket_value(&fake.last_wsd_create_xml(), "sca:ColorProcessing"), "Grayscale8");
+    let (_, _, rgb) = imagefmt::jpeg_to_rgb(&out.bytes).unwrap();
+    let px: Vec<u8> = rgb.chunks(3).map(|p| p[0]).collect();
+    assert!(px.iter().any(|&v| v > 30 && v < 225), "8-bit gray must keep mid tones: {px:?}");
+}
+
+#[test]
+fn lineart_scan_decodes_the_firmwares_1bit_page() {
+    // Live: the 1-bit BMP has a 2-entry palette but biClrUsed = 256.
+    let (fake, out) = scan_with(ColorMode::Lineart, 300, OutputFormat::Tiff);
+    assert_eq!(
+        ticket_value(&fake.last_wsd_create_xml(), "sca:ColorProcessing"),
+        "BlackAndWhite1"
+    );
+    assert!(imagefmt::is_tiff(&out.bytes));
+}
+
+#[test]
+fn unsupported_resolution_is_rounded_up_to_one_the_scanner_has() {
+    // Live: WSD offers 75/150/300/600/1200 and scans 100 dpi silently at 75,
+    // while the file claimed 100 (wrong physical size in a PDF).
+    let (fake, out) = scan_with(ColorMode::Color, 100, OutputFormat::Jpeg);
+    let res = fake.last_wsd_create_xml();
+    let res = res.split("sca:Resolution>").nth(1).unwrap();
+    assert_eq!(ticket_value(res, "sca:Width"), "150");
+    assert_eq!(out.dpi, 150, "the output must state the resolution it really has");
+    let (w, _) = imagefmt::jpeg_dimensions(&out.bytes).unwrap();
+    assert_eq!(w, 150 / 25, "fake encodes the effective dpi as width");
+}
