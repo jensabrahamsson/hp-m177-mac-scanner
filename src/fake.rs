@@ -35,6 +35,9 @@ pub struct FakeState {
 pub struct FakeWsdJob {
     pub id: u32,
     pub user: String,
+    /// ADF jobs stay open after a page until NoImagesAvailable or CancelJob.
+    pub adf: bool,
+    pub pages_sent: u32,
 }
 
 #[derive(Clone)]
@@ -61,6 +64,8 @@ impl FakeDevice {
                 .map(|(i, user)| FakeWsdJob {
                     id: 900 + i as u32,
                     user: user.clone(),
+                    adf: false,
+                    pages_sent: 0,
                 })
                 .collect(),
             job_counter: 100,
@@ -528,14 +533,25 @@ fn handle_wsd(
         let id: u32 = first_text(body, "JobId").and_then(|s| s.parse().ok()).unwrap_or(0);
         {
             let mut st = state.lock().unwrap();
-            let before = st.wsd_jobs.len();
-            st.wsd_jobs.retain(|j| j.id != id);
-            if st.wsd_jobs.len() == before {
+            let Some(pos) = st.wsd_jobs.iter().position(|j| j.id == id) else {
                 return (
                     500,
                     "application/soap+xml; charset=utf-8".into(),
                     br#"<?xml version="1.0"?><SOAP-ENV:Envelope xmlns:SOAP-ENV="http://www.w3.org/2003/05/soap-envelope"><SOAP-ENV:Body><SOAP-ENV:Fault><SOAP-ENV:Code><SOAP-ENV:Value>SOAP-ENV:Sender</SOAP-ENV:Value><SOAP-ENV:Subcode><SOAP-ENV:Value>wscn:ClientErrorJobIdNotFound</SOAP-ENV:Value></SOAP-ENV:Subcode></SOAP-ENV:Code></SOAP-ENV:Fault></SOAP-ENV:Body></SOAP-ENV:Envelope>"#.to_vec(),
                 );
+            };
+            let job = &mut st.wsd_jobs[pos];
+            if job.adf && job.pages_sent >= 1 {
+                st.wsd_jobs.remove(pos);
+                return (
+                    500,
+                    "application/soap+xml; charset=utf-8".into(),
+                    br#"<?xml version="1.0"?><SOAP-ENV:Envelope xmlns:SOAP-ENV="http://www.w3.org/2003/05/soap-envelope"><SOAP-ENV:Body><SOAP-ENV:Fault><SOAP-ENV:Code><SOAP-ENV:Value>SOAP-ENV:Sender</SOAP-ENV:Value><SOAP-ENV:Subcode><SOAP-ENV:Value>wscn:ClientErrorNoImagesAvailable</SOAP-ENV:Value></SOAP-ENV:Subcode></SOAP-ENV:Code></SOAP-ENV:Fault></SOAP-ENV:Body></SOAP-ENV:Envelope>"#.to_vec(),
+                );
+            }
+            job.pages_sent += 1;
+            if !job.adf {
+                st.wsd_jobs.remove(pos);
             }
         }
         let bmp = crate::imagefmt::solid_bmp_bgra(2, 2, 0, 0, 255);
@@ -585,11 +601,13 @@ fn wsd_create_admission(
     }
     st.job_counter += 1;
     let id = st.job_counter;
+    let adf = ticket.map_or(false, |t| t.source == crate::model::ScanSource::Adf);
     st.wsd_jobs.push(FakeWsdJob {
         id,
-        user: "hp-m177".into(),
+        user: first_text(body, "JobOriginatingUserName").unwrap_or_default(),
+        adf,
+        pages_sent: 0,
     });
-    let adf = ticket.map_or(false, |t| t.source == crate::model::ScanSource::Adf);
     st.adf_pages_remaining = if !adf || st.paper_in_adf { 1 } else { 0 };
     Some((
         std::time::Duration::from_millis(opts.wsd_create_delay_ms),

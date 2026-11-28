@@ -102,19 +102,32 @@ best-effort `CancelJob`.
 
 `scan()` therefore, on every WSD job:
 
-1. lists active jobs and cancels the ones it created (`JobOriginatingUserName`
-   `hp-m177`); another computer's job is waited out for up to 30 s and never
-   cancelled (`ScannerBusy` after that);
-2. treats a silent `GetActiveJobs` (no HTTP answer in 5 s) as an unreachable
-   service, so a dead host does not cost the long create timeout;
+1. lists active jobs and cancels only jobs this client **abandoned**: the
+   owner (`JobName` / `JobOriginatingUserName`) is `hp-m177/<machine>/<pid>`
+   (machine = FNV hash of the host name; the firmware keeps the full
+   string), and a job counts as abandoned when it is from this Mac and its
+   pid is no longer running (or is our own pid: scans are serialised per
+   device inside one process). Plain `hp-m177` (older builds) is always
+   abandoned. Anything else, a live scan in another process, another Mac,
+   another program, is waited out for up to 30 s and never cancelled
+   (`ScannerBusy` after that);
+2. treats a silent `GetActiveJobs` (no HTTP answer in 5 s, twice) as an
+   unreachable service, so a dead host does not cost the long create timeout;
 3. waits up to **60 s** for `CreateScanJob`, retrying `NotAcceptingJobs`
    within the 30 s busy window; if the answer never comes it cancels its own
    pending jobs before returning;
 4. retrieves with a dpi-scaled timeout (**60 s** up to 300 dpi, **180 s** to
-   600, 400 s above) and cancels the job if the retrieve fails.
+   600, 400 s above) and then always sends `CancelJob`: after a failure
+   nobody will retrieve the job, and an ADF job holds its remaining pages
+   until closed.
 
-For SOAP device records the own-job cleanup also runs before the SOAP
-attempt, since a pending WSD job blocks SOAP too.
+The SOAP path tries WSD on the SOAP port first and moves on to 3911 only
+when that port does not speak WSD; a busy scanner, an empty ADF or a
+timeout is reported once instead of being waited out twice.
+`hp-m177 release` runs the same cleanup on demand (the GUI's Cancel).
+
+The cleanup also runs before SOAP and eSCL attempts, since a pending WSD job
+blocks the shared engine for every protocol.
 
 `scan()` on a newly added host prefers **native eSCL ScanJobs** when
 `GET /eSCL/ScanJobs` is not 404, else HP SOAP, else WSD. The AirScan
