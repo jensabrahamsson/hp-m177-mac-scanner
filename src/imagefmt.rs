@@ -705,6 +705,217 @@ mod tests {
         );
     }
 
+    fn protocol_msg(err: Error) -> String {
+        match err {
+            Error::Protocol(m) => m,
+            other => panic!("expected Protocol error, got {other:?}"),
+        }
+    }
+
+    /// Bottom-up BMP with an explicit header so each test can vary one field.
+    fn bmp_with(bits: u16, compression: u32, width: i32, height: i32, palette: &[[u8; 4]], pixels: &[u8]) -> Vec<u8> {
+        let off = 14 + 40 + palette.len() * 4;
+        let mut out = Vec::new();
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&((off + pixels.len()) as u32).to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out.extend_from_slice(&(off as u32).to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&bits.to_le_bytes());
+        out.extend_from_slice(&compression.to_le_bytes());
+        out.extend_from_slice(&(pixels.len() as u32).to_le_bytes());
+        out.extend_from_slice(&[0; 8]);
+        out.extend_from_slice(&(palette.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for p in palette {
+            out.extend_from_slice(p);
+        }
+        out.extend_from_slice(pixels);
+        out
+    }
+
+    #[test]
+    fn jpeg_probes_tolerate_padding_restart_markers_and_missing_frames() {
+        // Fill bytes and RST/EOI markers before the frame header are skipped.
+        let mut jpg = vec![0xff, 0xd8, 0x00, 0x00, 0xff, 0xd0, 0xff, 0xd9];
+        jpg.extend_from_slice(&synthetic_jpeg("c", ColorMode::Gray)[2..]);
+        assert_eq!(jpeg_dimensions(&jpg), Some((8, 8)));
+        let mut gray = vec![0xff, 0xd8, 0x00, 0x00];
+        gray.extend_from_slice(&synthetic_jpeg("c", ColorMode::Gray)[2..]);
+        assert!(jpeg_is_gray(&gray), "fill bytes before COM/SOF are skipped");
+        // No SOF at all.
+        let no_sof = [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xd9];
+        assert_eq!(jpeg_dimensions(&no_sof), None);
+        assert!(!jpeg_is_gray(&no_sof));
+        assert_eq!(jpeg_dimensions(&[0xff, 0xd8]), None);
+        // An encoder JPEG has APP0/DQT/SOF but no COM marker.
+        let enc = rgb_to_jpeg(&[9; 4 * 4 * 3], 4, 4, 80).unwrap();
+        assert_eq!(jpeg_dimensions(&enc), Some((4, 4)));
+        assert_eq!(jpeg_comment(&enc), None);
+        assert!(!jpeg_is_gray(&enc));
+        // COM after padding and a restart marker is still found.
+        let mut padded = vec![0xff, 0xd8, 0x00, 0xff, 0xd9];
+        padded.extend_from_slice(&synthetic_jpeg("late", ColorMode::Color)[2..]);
+        assert_eq!(jpeg_comment(&padded).as_deref(), Some("late"));
+        // Truncated COM length is not read past the end.
+        assert_eq!(jpeg_comment(&[0xff, 0xd8, 0xff, 0xfe, 0x00, 0x40, b'x']), None);
+        assert!(!is_jpeg(&[0xff, 0xd8, 0x00, 0x00]), "no EOI");
+        assert!(!is_jpeg(&[0xff, 0xd8]), "too short");
+        assert!(!is_pdf(b"%PDF-1.4 no trailer"));
+    }
+
+    #[test]
+    fn pdf_wrapper_rejects_non_jpeg_and_tags_gray_images() {
+        let msg = protocol_msg(jpeg_to_pdf(b"not a jpeg").unwrap_err());
+        assert!(msg.contains("non-JPEG"), "{msg}");
+        let gray = gray_to_jpeg(&[0, 64, 128, 255], 2, 2, 80).unwrap();
+        let pdf = jpeg_to_pdf_at_dpi(&gray, 0).unwrap();
+        assert!(is_pdf(&pdf));
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/ColorSpace /DeviceGray"), "{text}");
+        // dpi 0 is clamped to 1 rather than dividing by zero: 2px -> 144pt.
+        assert!(text.contains("MediaBox [0 0 144.00 144.00]"), "{text}");
+    }
+
+    #[test]
+    fn encoders_reject_bad_geometry_and_short_buffers() {
+        for (w, h) in [(0, 1), (1, 0), (70_000, 1)] {
+            let m = protocol_msg(rgb_to_jpeg(&[0; 3], w, h, 80).unwrap_err());
+            assert!(m.contains("out of range"), "{m}");
+            let m = protocol_msg(gray_to_jpeg(&[0; 3], w, h, 80).unwrap_err());
+            assert!(m.contains("out of range"), "{m}");
+        }
+        let m = protocol_msg(rgb_to_jpeg(&[0; 5], 2, 1, 80).unwrap_err());
+        assert!(m.contains("shorter"), "{m}");
+        let m = protocol_msg(gray_to_jpeg(&[0; 1], 2, 1, 80).unwrap_err());
+        assert!(m.contains("shorter"), "{m}");
+        let m = protocol_msg(rgb_to_tiff(&[0; 3], 0, 1, 300).unwrap_err());
+        assert!(m.contains("out of range"), "{m}");
+        let m = protocol_msg(rgb_to_tiff(&[0; 5], 2, 1, 300).unwrap_err());
+        assert!(m.contains("shorter"), "{m}");
+        let m = protocol_msg(gray_to_tiff(&[0; 1], 1, 0, 300).unwrap_err());
+        assert!(m.contains("out of range"), "{m}");
+        let m = protocol_msg(gray_to_tiff(&[0; 1], 2, 1, 300).unwrap_err());
+        assert!(m.contains("shorter"), "{m}");
+        let m = protocol_msg(jpeg_to_tiff(b"junk", 300).unwrap_err());
+        assert!(m.contains("jpeg decode"), "{m}");
+    }
+
+    #[test]
+    fn bare_dib_without_file_header_decodes() {
+        let bmp = solid_bmp_bgra(3, 2, 10, 20, 30);
+        let dib = &bmp[14..];
+        assert!(!is_bmp(dib));
+        assert!(is_dib(dib));
+        let (w, h, rgb) = decode_bmp_or_dib(dib).unwrap();
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(&rgb[0..3], &[30, 20, 10]);
+        assert!(!is_dib(&[0; 39]));
+        assert!(!is_dib(&[7; 64]), "unknown header size");
+        let m = protocol_msg(decode_bmp_or_dib(b"GIF89a................................................").unwrap_err());
+        assert!(m.contains("not a BMP/DIB"), "{m}");
+    }
+
+    #[test]
+    fn bmp_decoder_reads_24bit_bottom_up_and_8bit_palette() {
+        // 2x2, 24-bit, bottom-up: rows padded to 8 bytes. Bottom row first.
+        let px24 = [
+            0, 0, 255, 0, 255, 0, 0, 0, // bottom: red, green
+            255, 0, 0, 255, 255, 255, 0, 0, // top: blue, white
+        ];
+        let bmp = bmp_with(24, 0, 2, 2, &[], &px24);
+        let (w, h, rgb) = decode_bmp_or_dib(&bmp).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(rgb, [0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 0]);
+
+        // 8-bit with a two-entry palette; index 5 falls back to gray 5.
+        let palette = [[0, 0, 0, 0], [255, 128, 0, 0]];
+        let px8 = [1, 0, 5, 0];
+        let bmp = bmp_with(8, 0, 3, -1, &palette, &px8);
+        let (_, _, rgb) = decode_bmp_or_dib(&bmp).unwrap();
+        assert_eq!(rgb, [0, 128, 255, 0, 0, 0, 5, 5, 5]);
+
+        // colors_used = 0 means a full 256-entry palette precedes the pixels;
+        // a file that omits it is rejected rather than read as palette bytes.
+        let bmp = bmp_with(8, 0, 1, 1, &[], &[0, 0, 0, 0]);
+        let m = protocol_msg(decode_bmp_or_dib(&bmp).unwrap_err());
+        assert!(m.contains("offset past end"), "{m}");
+    }
+
+    #[test]
+    fn bmp_decoder_rejects_what_it_cannot_read() {
+        let m = protocol_msg(decode_bmp_or_dib(&bmp_with(24, 0, 0, 1, &[], &[0; 4])).unwrap_err());
+        assert!(m.contains("geometry"), "{m}");
+        let mut planes = bmp_with(24, 0, 1, 1, &[], &[0; 4]);
+        planes[26] = 2;
+        let m = protocol_msg(decode_bmp_or_dib(&planes).unwrap_err());
+        assert!(m.contains("geometry"), "{m}");
+        let m = protocol_msg(decode_bmp_or_dib(&bmp_with(24, 1, 1, 1, &[], &[0; 4])).unwrap_err());
+        assert!(m.contains("compressed"), "{m}");
+        let m = protocol_msg(decode_bmp_or_dib(&bmp_with(16, 0, 1, 1, &[], &[0; 4])).unwrap_err());
+        assert!(m.contains("bit depth 16"), "{m}");
+        let m = protocol_msg(decode_bmp_or_dib(&bmp_with(24, 0, 4, 4, &[], &[0; 4])).unwrap_err());
+        assert!(m.contains("row past end"), "{m}");
+        let mut far = bmp_with(24, 0, 1, 1, &[], &[0; 4]);
+        far[10..14].copy_from_slice(&9999u32.to_le_bytes());
+        let m = protocol_msg(decode_bmp_or_dib(&far).unwrap_err());
+        assert!(m.contains("offset past end"), "{m}");
+        let truncated = {
+            let mut d = solid_bmp_bgra(1, 1, 0, 0, 0)[14..54].to_vec();
+            d.truncate(40);
+            d
+        };
+        // A 40-byte DIB header with no pixels at all.
+        let m = protocol_msg(decode_bmp_or_dib(&truncated).unwrap_err());
+        assert!(m.contains("past end"), "{m}");
+        let m = protocol_msg(parse_dib(&[0; 39], &[0; 39], 0).unwrap_err());
+        assert!(m.contains("truncated DIB"), "{m}");
+    }
+
+    #[test]
+    fn bitfields_masks_scale_narrow_channels_and_zero_masks() {
+        // 32-bit BI_BITFIELDS with 5-bit red, 6-bit green, no blue channel.
+        let mut bmp = bitfields_bgra_bmp(1, 1, 0, 0, 0);
+        bmp[54..58].copy_from_slice(&0x0000_f800u32.to_le_bytes());
+        bmp[58..62].copy_from_slice(&0x0000_07e0u32.to_le_bytes());
+        bmp[62..66].copy_from_slice(&0u32.to_le_bytes());
+        bmp[66..70].copy_from_slice(&0x0000_ffffu32.to_le_bytes());
+        let (_, _, rgb) = decode_bmp_or_dib(&bmp).unwrap();
+        assert_eq!(rgb, [255, 255, 0]);
+        assert_eq!(extract_mask(0x10, 0x10), 255, "1-bit channel");
+        assert_eq!(read_bitfields_masks(&[0; 40], 40), (0x00ff_0000, 0x0000_ff00, 0x0000_00ff));
+    }
+
+    #[test]
+    fn lineart_thresholds_to_pure_black_and_white() {
+        let rgb = [10, 10, 10, 240, 240, 240, 200, 30, 30, 30, 200, 30];
+        let jpeg = rgb_to_jpeg(&rgb, 2, 2, 95).unwrap();
+        let bw = apply_lineart_jpeg(&jpeg).unwrap();
+        let (w, h, px) = jpeg_to_rgb(&bw).unwrap();
+        assert_eq!((w, h), (2, 2));
+        // Mostly saturated after re-encoding: every sample near 0 or 255.
+        assert!(px.iter().all(|&v| v < 64 || v > 192), "{px:?}");
+        assert!(px[0] < 64 && px[3] > 192, "{px:?}");
+        assert!(apply_lineart_jpeg(b"junk").is_err());
+    }
+
+    #[test]
+    fn jpeg_decode_reports_cmyk_and_garbage() {
+        let mut cmyk = Vec::new();
+        jpeg_encoder::Encoder::new(&mut cmyk, 80)
+            .encode(&[0u8; 2 * 2 * 4], 2, 2, jpeg_encoder::ColorType::Cmyk)
+            .unwrap();
+        let m = protocol_msg(jpeg_to_rgb(&cmyk).unwrap_err());
+        assert!(m.contains("CMYK"), "{m}");
+        let m = protocol_msg(jpeg_to_rgb(b"\xff\xd8junk").unwrap_err());
+        assert!(m.contains("jpeg decode"), "{m}");
+        let (w, h, rgb) = jpeg_to_rgb(&gray_to_jpeg(&[128; 4], 2, 2, 90).unwrap()).unwrap();
+        assert_eq!((w, h, rgb.len()), (2, 2, 12), "gray expands to RGB");
+    }
+
     #[test]
     fn live_wsd_mtom_bmp_decodes_without_pixel_dumps() {
         let raw = include_bytes!("../fixtures/live/wsd-RetrieveImage.mtom");

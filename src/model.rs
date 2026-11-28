@@ -469,4 +469,276 @@ mod tests {
             "Other LAN MFP Scanner"
         );
     }
+
+    fn invalid(err: crate::error::Error) -> String {
+        match err {
+            crate::error::Error::InvalidRequest(m) => m,
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scan_source_accepts_aliases_and_names_each_protocol() {
+        for raw in ["platen", " Flatbed ", "GLASS"] {
+            assert_eq!(ScanSource::parse(raw).unwrap(), ScanSource::Platen, "{raw}");
+        }
+        for raw in ["adf", "Feeder"] {
+            assert_eq!(ScanSource::parse(raw).unwrap(), ScanSource::Adf, "{raw}");
+        }
+        let msg = invalid(ScanSource::parse("Tray2").unwrap_err());
+        assert!(msg.contains("'tray2'") && msg.contains("platen or adf"), "{msg}");
+        assert_eq!(ScanSource::Platen.soap_name(), "Platen");
+        assert_eq!(ScanSource::Adf.soap_name(), "ADF");
+        assert_eq!(ScanSource::Platen.escl_name(), "Platen");
+        assert_eq!(ScanSource::Adf.escl_name(), "Feeder");
+        assert_eq!(ScanSource::Platen.to_string(), "platen");
+        assert_eq!(ScanSource::Adf.to_string(), "adf");
+    }
+
+    #[test]
+    fn color_mode_accepts_aliases_and_names_each_protocol() {
+        for raw in ["color", "RGB", "rgb24", "colour"] {
+            assert_eq!(ColorMode::parse(raw).unwrap(), ColorMode::Color, "{raw}");
+        }
+        for raw in ["gray", "grey", "Grayscale", "greyscale", "grayscale8"] {
+            assert_eq!(ColorMode::parse(raw).unwrap(), ColorMode::Gray, "{raw}");
+        }
+        for raw in ["lineart", "bw", "b/w", "black", "binary", "BlackAndWhite1", "blackandwhite"] {
+            assert_eq!(ColorMode::parse(raw).unwrap(), ColorMode::Lineart, "{raw}");
+        }
+        let msg = invalid(ColorMode::parse("sepia").unwrap_err());
+        assert!(msg.contains("'sepia'") && msg.contains("color, gray, or lineart"), "{msg}");
+        let modes = [ColorMode::Color, ColorMode::Gray, ColorMode::Lineart];
+        let shown: Vec<_> = modes.iter().map(|m| m.to_string()).collect();
+        assert_eq!(shown, ["color", "gray", "lineart"]);
+        // Display round-trips through parse.
+        for m in modes {
+            assert_eq!(ColorMode::parse(&m.to_string()).unwrap(), m);
+        }
+    }
+
+    #[test]
+    fn output_format_accepts_aliases_with_extension_and_mime() {
+        for raw in ["jpg", "JPEG", "jfif", "image/jpeg"] {
+            assert_eq!(OutputFormat::parse(raw).unwrap(), OutputFormat::Jpeg, "{raw}");
+        }
+        for raw in ["pdf", "application/pdf"] {
+            assert_eq!(OutputFormat::parse(raw).unwrap(), OutputFormat::Pdf, "{raw}");
+        }
+        for raw in ["tif", "TIFF", "image/tiff"] {
+            assert_eq!(OutputFormat::parse(raw).unwrap(), OutputFormat::Tiff, "{raw}");
+        }
+        let msg = invalid(OutputFormat::parse("png").unwrap_err());
+        assert!(msg.contains("'png'") && msg.contains("jpeg, pdf, or tiff"), "{msg}");
+        let all = [OutputFormat::Jpeg, OutputFormat::Pdf, OutputFormat::Tiff];
+        let ext: Vec<_> = all.iter().map(|f| f.extension()).collect();
+        let mime: Vec<_> = all.iter().map(|f| f.mime()).collect();
+        assert_eq!(ext, ["jpg", "pdf", "tiff"]);
+        assert_eq!(mime, ["image/jpeg", "application/pdf", "image/tiff"]);
+        for f in all {
+            assert_eq!(OutputFormat::parse(&f.to_string()).unwrap(), f);
+            assert_eq!(OutputFormat::parse(f.extension()).unwrap(), f);
+            assert_eq!(OutputFormat::parse(f.mime()).unwrap(), f);
+        }
+    }
+
+    #[test]
+    fn scan_region_parses_and_rejects_bad_input() {
+        assert_eq!(
+            ScanRegion::parse(" 10, 20 ,300,400").unwrap(),
+            ScanRegion {
+                x: 10,
+                y: 20,
+                width: 300,
+                height: 400
+            }
+        );
+        let msg = invalid(ScanRegion::parse("1,2,3").unwrap_err());
+        assert!(msg.contains("x,y,width,height"), "{msg}");
+        let msg = invalid(ScanRegion::parse("1,2,3,4,5").unwrap_err());
+        assert!(msg.contains("x,y,width,height"), "{msg}");
+        let msg = invalid(ScanRegion::parse("1,2,three,4").unwrap_err());
+        assert!(msg.contains("integers"), "{msg}");
+        let msg = invalid(ScanRegion::parse("1,2,-3,4").unwrap_err());
+        assert!(msg.contains("integers"), "{msg}");
+        let msg = invalid(ScanRegion::parse("0,0,0,100").unwrap_err());
+        assert!(msg.contains("> 0"), "{msg}");
+        let msg = invalid(ScanRegion::parse("0,0,100,0").unwrap_err());
+        assert!(msg.contains("> 0"), "{msg}");
+    }
+
+    fn record(job: JobProtocol, has_escl_caps: bool) -> DeviceRecord {
+        DeviceRecord {
+            id: "id".into(),
+            name: PRODUCT_NAME.into(),
+            host: "10.0.0.9".into(),
+            job,
+            has_escl_caps,
+            has_platen: true,
+            has_adf: true,
+            uuid: None,
+        }
+    }
+
+    #[test]
+    fn device_urls_follow_the_saved_job_protocol() {
+        let soap = record(JobProtocol::soap(8289), true);
+        assert_eq!(soap.soap_url().as_deref(), Some("http://10.0.0.9:8289/"));
+        assert_eq!(soap.escl_base().as_deref(), Some("http://10.0.0.9:80/eSCL"));
+        let soap_no_caps = record(JobProtocol::Soap { port: 8289 }, false);
+        assert_eq!(soap_no_caps.escl_base(), None);
+
+        let escl = record(JobProtocol::Escl { port: 8080 }, false);
+        assert_eq!(escl.soap_url(), None);
+        assert_eq!(escl.escl_base().as_deref(), Some("http://10.0.0.9:8080/eSCL"));
+
+        let wsd = record(JobProtocol::Wsd { port: 3911 }, true);
+        assert_eq!(wsd.soap_url(), None);
+        assert_eq!(wsd.escl_base().as_deref(), Some("http://10.0.0.9:80/eSCL"));
+        assert_eq!(record(JobProtocol::Wsd { port: 3911 }, false).escl_base(), None);
+    }
+
+    #[test]
+    fn device_record_json_keeps_job_kind_tag() {
+        let rec = record(JobProtocol::Wsd { port: 3911 }, true);
+        let json = serde_json::to_string(&rec).unwrap();
+        assert!(json.contains(r#""job":{"kind":"wsd","port":3911}"#), "{json}");
+        let back: DeviceRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, rec);
+    }
+
+    #[test]
+    fn scan_request_validates_dpi_and_fills_media_box() {
+        let mut req = ScanRequest::default();
+        assert_eq!(req.source, ScanSource::Platen);
+        assert_eq!(req.color, ColorMode::Color);
+        assert_eq!(req.dpi, 300);
+        assert_eq!(req.format, OutputFormat::Jpeg);
+        req.validate().unwrap();
+        for dpi in [1, 1200] {
+            req.dpi = dpi;
+            req.validate().unwrap();
+        }
+        for dpi in [0, 1201] {
+            req.dpi = dpi;
+            let msg = invalid(req.validate().unwrap_err());
+            assert!(msg.contains(&format!("{dpi} dpi")) && msg.contains("1–1200"), "{msg}");
+        }
+        assert_eq!(req.media_size(), (8500, 11690));
+        assert_eq!(
+            req.region_or_full(),
+            ScanRegion {
+                x: 0,
+                y: 0,
+                width: 8500,
+                height: 11690
+            }
+        );
+        req.source = ScanSource::Adf;
+        assert_eq!(req.media_size(), (8500, 14000));
+        assert_eq!(req.region_or_full().height, 14000);
+        let crop = ScanRegion {
+            x: 1,
+            y: 2,
+            width: 3,
+            height: 4,
+        };
+        req.region = Some(crop);
+        assert_eq!(req.region_or_full(), crop);
+    }
+
+    #[test]
+    fn default_scan_path_lands_in_documents_with_extension() {
+        let p = default_scan_path(OutputFormat::Pdf);
+        assert_eq!(p.parent().unwrap(), default_scan_dir());
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("scan-") && name.ends_with(".pdf"), "{name}");
+        let stamp = &name["scan-".len()..name.len() - ".pdf".len()];
+        assert!(stamp.parse::<u64>().unwrap() > 0, "{name}");
+        if std::env::var_os("HOME").is_some() {
+            assert!(default_scan_dir().ends_with("Documents"));
+        }
+    }
+
+    fn caps(colors: &[&str], platen: bool, adf: bool) -> SoapCapabilities {
+        SoapCapabilities {
+            formats: vec!["jfif".into()],
+            colors: colors.iter().map(|c| c.to_string()).collect(),
+            platen,
+            adf,
+            adf_duplex: false,
+            state: "Idle".into(),
+            paper_in_adf: false,
+            platen_max: (8500, 11690),
+            adf_max: (8500, 14000),
+            platen_optical_dpi: 1200,
+            adf_optical_dpi: 300,
+            make_and_model: None,
+        }
+    }
+
+    #[test]
+    fn soap_capabilities_match_firmware_color_spellings() {
+        let full = caps(&["RGB24", "GrayScale8", "BlackandWhite1"], true, true);
+        assert!(full.supports_color(ColorMode::Color));
+        assert!(full.supports_color(ColorMode::Gray));
+        assert!(full.supports_color(ColorMode::Lineart));
+        let loose = caps(&["rgb-24", "Gray16", "bw"], true, true);
+        assert!(loose.supports_color(ColorMode::Color));
+        assert!(loose.supports_color(ColorMode::Gray));
+        assert!(loose.supports_color(ColorMode::Lineart));
+        let color_only = caps(&["RGB24"], true, true);
+        assert!(!color_only.supports_color(ColorMode::Gray));
+        assert!(!color_only.supports_color(ColorMode::Lineart));
+        let none = caps(&[], true, true);
+        assert!(!none.supports_color(ColorMode::Color));
+    }
+
+    #[test]
+    fn probe_result_becomes_device_or_explains_missing_protocol() {
+        let probe = ProbeResult {
+            host: "Scanner_1.local".into(),
+            name: "Some MFP".into(),
+            soap: Some(caps(&["RGB24"], true, false)),
+            escl_caps: true,
+            escl_jobs: false,
+            preferred: Some(JobProtocol::Soap { port: 8289 }),
+        };
+        let dev = probe.clone().into_device().unwrap();
+        assert_eq!(dev.id, "scanner-1.local");
+        assert_eq!(dev.name, "Some MFP");
+        assert_eq!(dev.host, "Scanner_1.local");
+        assert_eq!(dev.job, JobProtocol::Soap { port: 8289 });
+        assert!(dev.has_escl_caps);
+        assert!(dev.has_platen && !dev.has_adf, "SOAP caps decide platen/ADF");
+        assert_eq!(dev.uuid, None);
+
+        let wsd_only = ProbeResult {
+            soap: None,
+            preferred: Some(JobProtocol::Wsd { port: 3911 }),
+            ..probe.clone()
+        };
+        let dev = wsd_only.into_device().unwrap();
+        assert!(dev.has_platen && dev.has_adf, "without SOAP caps assume both");
+
+        let nothing = ProbeResult {
+            preferred: None,
+            ..probe
+        };
+        match nothing.into_device().unwrap_err() {
+            crate::error::Error::NoScanProtocol { host, soap_port } => {
+                assert_eq!(host, "Scanner_1.local");
+                assert_eq!(soap_port, DEFAULT_SOAP_PORT);
+            }
+            other => panic!("expected NoScanProtocol, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn slug_id_is_lowercase_and_filesystem_safe() {
+        assert_eq!(slug_id("192.168.0.20"), "192.168.0.20");
+        assert_eq!(slug_id("My Printer.LOCAL"), "my-printer.local");
+        assert_eq!(slug_id("host:8289/x"), "host-8289-x");
+        assert_eq!(slug_id(""), "scanner");
+    }
 }
