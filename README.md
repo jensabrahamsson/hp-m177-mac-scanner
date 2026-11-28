@@ -235,6 +235,14 @@ whose URI or name looks like the M177fw already exists, it is left untouched.
 cargo test --locked
 ```
 
+Live end-to-end tests drive the shipped CLI, bridge and window against a
+real scanner (paper on the glass, empty feeder). They are skipped unless
+asked for:
+
+```bash
+HP_M177_LIVE_HOST=<scanner-ip> cargo test --locked --test live -- --ignored --test-threads=1
+```
+
 The suite starts a protocol-accurate fake MFP (SOAP + DIME + WSD `/scanner`
 + eSCL caps), drives the library, launches the real CLI twice (JPEG platen
 color, then PDF ADF gray), and launches GUI automation twice the same way
