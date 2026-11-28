@@ -78,6 +78,15 @@ best-effort `CancelJob`.
 - `RetrieveImage` returns `multipart/related` XOP; the image part is
   `image/bmp` (32-bit top-down DIB, ~2528×3465 at 300 dpi)
 - The client converts BMP → JPEG / PDF / TIFF
+- `ColorProcessing` must use the WSD spellings `RGB24`, `Grayscale8`,
+  `BlackAndWhite1`. The SOAP spellings (`GrayScale8`, `BlackandWhite1`) are
+  accepted but ignored and give a 1-bit page.
+- Page shapes (captured live): RGB24 is 32-bit top-down; Grayscale8 is
+  8-bit with a 256-entry gray palette; BlackAndWhite1 is 1-bit with a
+  2-entry palette although `biClrUsed` says 256 (trust `bfOffBits`).
+- `PlatenResolutions` are 75/150/300/600/1200. Any other value is accepted
+  and silently scanned at 75 dpi, so the client rounds up to the next
+  supported value and reports that resolution in the output.
 - The SOAP path tries WSD on the SOAP port `/scanner` first (live: fault
   Error 8), then TCP **3911**.
 

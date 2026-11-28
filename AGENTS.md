@@ -24,7 +24,9 @@ cargo install --path . --locked
 ```
 
 `rust-toolchain.toml` pins **1.82.0**. CI (`.github/workflows/test.yml`) runs
-`cargo test --locked`. The AppKit helper needs **swiftc** and **macOS 12+**.
+`cargo test --locked`. Before merging a change to the scan path, also run
+the live suite against a real scanner:
+`HP_M177_LIVE_HOST=<ip> cargo test --locked --test live -- --ignored --test-threads=1`. The AppKit helper needs **swiftc** and **macOS 12+**.
 
 Installs CLI tools to `~/.cargo/bin` and the app bundle to
 `~/Applications/HP Color LaserJet Pro MFP M177fw Scanner.app`.
@@ -54,6 +56,8 @@ Installs CLI tools to `~/.cargo/bin` and the app bundle to
 - Prefer a short timeout on HP SOAP (TCP 8289), then fall back to WSD 3911.
   gSOAP Error 13 is `SOAP_NO_METHOD` and Error 4 is `SOAP_TYPE`: neither
   means "busy", so neither is retried.
+- WSD tickets use the WSD color spellings and a supported resolution
+  (`wsd::resolution_for`); see `docs/PROTOCOL.md`.
 - Never leave a WSD job on the device. The MFP keeps a job from the moment
   CreateScanJob arrives (even if the client gave up waiting) until
   RetrieveImage or CancelJob, and refuses every new job meanwhile. Do not
