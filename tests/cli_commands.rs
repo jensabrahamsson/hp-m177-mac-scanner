@@ -586,3 +586,21 @@ fn bridge_binary_reports_startup_errors() {
     let out = bridge_bin(&u).arg("--port").arg("nope").output().unwrap();
     assert_eq!(out.status.code(), Some(2), "clap usage error");
 }
+
+#[test]
+fn discover_with_zero_timeout_reports_nothing_seen() {
+    // A zero deadline starts no dns-sd browse at all.
+    let u = User::new("discover0");
+    assert_eq!(
+        u.ok(&["discover", "--timeout", "0"]),
+        "No IPP/scanner advertisements seen in 0s.\n"
+    );
+}
+
+#[test]
+fn add_printer_without_a_saved_scanner_fails_before_cups() {
+    // Fails on the empty device store; lpstat/lpadmin are never reached.
+    let u = User::new("addprinter");
+    let err = u.fails(&["add-printer"]);
+    assert!(err.contains("no scanners added yet"), "{err}");
+}
