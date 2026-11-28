@@ -105,9 +105,9 @@ fn appkit_gui_exists_and_invokes_cli() {
         {
             let idx = swift.find("func runPreview").expect("runPreview");
             let body = &swift[idx..idx + 900];
-            body.contains("--source\", \"platen\"") && body.contains("--dpi\", \"100\"")
+            body.contains("--source\", \"platen\"") && body.contains("--dpi\", Preview.dpi")
         },
-        "Preview must always pass --source platen and --dpi 100"
+        "Preview must always pass --source platen and the preview resolution"
     );
     assert!(
         swift.contains("showDropdown") && swift.contains("popUp") && swift.contains("chooseCycle"),

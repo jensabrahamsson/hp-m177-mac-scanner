@@ -674,6 +674,11 @@ fn wsd_scan(
     req: &ScanRequest,
 ) -> Result<ScanOutput> {
     let url = wsd::scanner_url(host, port);
+    // The output must state the resolution the device really scans at.
+    let req = &ScanRequest {
+        dpi: wsd::resolution_for(req.dpi),
+        ..req.clone()
+    };
     let created = wsd_create_when_free(transport, &url, req)?;
     let result = wsd_retrieve(transport, &url, req, &created);
     // Always close the job: after an error nobody will retrieve it, and an
