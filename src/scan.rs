@@ -17,8 +17,14 @@ const SOAP_FAST_TIMEOUT: Duration = Duration::from_secs(8);
 const SOAP_JOBINFO_TIMEOUT: Duration = Duration::from_secs(4);
 const SOAP_JOBINFO_DEADLINE: Duration = Duration::from_secs(20);
 const SOAP_RETRIEVE_TIMEOUT: Duration = Duration::from_secs(20);
-const WSD_CREATE_TIMEOUT: Duration = Duration::from_secs(8);
-const WSD_RETRIEVE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Live: CreateScanJob is answered only after lamp warm-up / calibration
+/// (6–10+ s on a resolution change or wake from sleep). Giving up earlier
+/// leaves a pending job that blocks the MFP, so wait generously.
+const WSD_CREATE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long another computer's job may hold the scanner before we give up.
+const WSD_BUSY_DEADLINE: Duration = Duration::from_secs(30);
+const WSD_BUSY_POLL: Duration = Duration::from_secs(1);
+const WSD_JOB_ADMIN_TIMEOUT: Duration = Duration::from_secs(5);
 const SOAP_BUSY_RETRIES: u32 = 3;
 const SOAP_BUSY_WAIT: Duration = Duration::from_millis(800);
 
@@ -29,17 +35,14 @@ pub fn scan(
 ) -> Result<ScanOutput> {
     req.validate()?;
     match &device.job {
-        JobProtocol::Soap { port } => match soap_scan(transport, &device.host, *port, req) {
-            Ok(out) => Ok(out),
-            Err(e) if should_fallback_to_wsd(&e) => wsd_after_soap(
-                transport,
-                &device.host,
-                *port,
-                req,
-                e,
-            ),
-            Err(e) => Err(e),
-        },
+        JobProtocol::Soap { port } => {
+            // SOAP and WSD share one scan engine: a job we left pending on
+            // WSD shows up as "Processing/Busy" here and blocks SOAP too.
+            for wsd_port in [*port, DEFAULT_WSD_PORT] {
+                let _ = wsd_release_own_jobs(transport, &wsd::scanner_url(&device.host, wsd_port));
+            }
+            soap_then_wsd(transport, &device.host, *port, req)
+        }
         JobProtocol::Escl { port } => match escl_scan(transport, &device.host, *port, req) {
             Ok(out) => Ok(out),
             Err(e) if should_fallback_from_escl(&e) => {
@@ -48,6 +51,16 @@ pub fn scan(
             Err(e) => Err(e),
         },
         JobProtocol::Wsd { port } => wsd_scan(transport, &device.host, *port, req),
+    }
+}
+
+fn soap_then_wsd(transport: &dyn Transport, host: &str, port: u16, req: &ScanRequest) -> Result<ScanOutput> {
+    {
+        match soap_scan(transport, host, port, req) {
+            Ok(out) => Ok(out),
+            Err(e) if should_fallback_to_wsd(&e) => wsd_after_soap(transport, host, port, req, e),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -132,6 +145,9 @@ fn wsd_after_soap(
     match wsd_scan(transport, host, soap_port, req) {
         Ok(out) => Ok(out),
         Err(w) => wsd_scan(transport, host, DEFAULT_WSD_PORT, req).map_err(|w2| {
+            if matches!(w2, Error::ScannerBusy(_) | Error::AdfEmpty) {
+                return w2;
+            }
             let soap_s = soap_err.to_string().to_ascii_lowercase();
             if req.source == ScanSource::Adf
                 && (soap_s.contains("no image") || soap_s.contains("retrieveimage"))
@@ -214,10 +230,11 @@ fn wait_until_idle(transport: &dyn Transport, host: &str, port: u16) {
     }
 }
 
+/// gSOAP "Error 13" is SOAP_NO_METHOD (the operation name is unknown), not
+/// "busy": retrying it only delays the WSD fallback.
 fn is_device_busy(e: &Error) -> bool {
     let n = e.to_string().to_ascii_lowercase();
-    n.contains("error 13")
-        || n.contains("busy")
+    n.contains("busy")
         || n.contains("in use")
         || n.contains("job already")
         || n.contains("device not ready")
@@ -520,6 +537,21 @@ fn post_xml_timeout(
     }
 }
 
+/// BMP transfer time grows with the square of the resolution (live 300 dpi
+/// colour: 9 s / 35 MB; 600 dpi: 35 s / 140 MB).
+fn wsd_retrieve_timeout(dpi: u32) -> Duration {
+    match dpi {
+        0..=300 => Duration::from_secs(60),
+        301..=600 => Duration::from_secs(180),
+        _ => Duration::from_secs(400),
+    }
+}
+
+/// One WSD job, end to end. The MFP keeps a job from the moment
+/// CreateScanJob arrives until RetrieveImage or CancelJob, and while any job
+/// is pending it refuses new ones. So: clear our own leftovers first, wait
+/// out other computers' jobs, wait through calibration, and cancel the job
+/// on every failure after it exists. Nothing may be left on the device.
 fn wsd_scan(
     transport: &dyn Transport,
     host: &str,
@@ -527,25 +559,115 @@ fn wsd_scan(
     req: &ScanRequest,
 ) -> Result<ScanOutput> {
     let url = wsd::scanner_url(host, port);
-    let xml = wsd::create_scan_job_xml(&url, req);
-    let created = match transport.execute(wsd::request(
-        &url,
-        wsd::ACTION_CREATE,
-        xml,
-        WSD_CREATE_TIMEOUT,
-    )) {
-        Ok(r) => soap::parse_create_job(&r.text())?,
-        Err(Error::Http { detail, .. }) => soap::parse_create_job(&detail)?,
-        Err(e) => return Err(e),
+    let created = wsd_create_when_free(transport, &url, req)?;
+    let result = wsd_retrieve(transport, &url, req, &created);
+    if result.is_err() {
+        wsd_cancel(transport, &url, &created.job_id);
+    }
+    result
+}
+
+fn wsd_create_when_free(
+    transport: &dyn Transport,
+    url: &str,
+    req: &ScanRequest,
+) -> Result<soap::CreatedJob> {
+    let busy_since = Instant::now();
+    loop {
+        let foreign = match wsd_release_own_jobs(transport, url) {
+            Engine::Free => None,
+            Engine::HeldBy(id) => Some(id),
+            // GetActiveJobs answers in milliseconds even while a job is
+            // pending, so silence means the service is gone: do not spend
+            // the long calibration timeout on it.
+            Engine::Silent(e) => return Err(e),
+        };
+        if let Some(other) = foreign {
+            if busy_since.elapsed() >= WSD_BUSY_DEADLINE {
+                return Err(Error::ScannerBusy(format!("job {other} is still pending")));
+            }
+            thread::sleep(WSD_BUSY_POLL);
+            continue;
+        }
+        let xml = wsd::create_scan_job_xml(url, req);
+        let answer = match transport.execute(wsd::request(url, wsd::ACTION_CREATE, xml, WSD_CREATE_TIMEOUT)) {
+            Ok(r) => r.text(),
+            Err(Error::Http { detail, .. }) => detail,
+            Err(e) => {
+                // The device may have created the job even though we never
+                // saw the answer. Do not leave it holding the scanner.
+                let _ = wsd_release_own_jobs(transport, url);
+                return Err(e);
+            }
+        };
+        if wsd::is_not_accepting_jobs(&answer) {
+            if busy_since.elapsed() >= WSD_BUSY_DEADLINE {
+                return Err(Error::ScannerBusy("the scanner is not accepting jobs".into()));
+            }
+            thread::sleep(WSD_BUSY_POLL);
+            continue;
+        }
+        return soap::parse_create_job(&answer);
+    }
+}
+
+enum Engine {
+    /// No pending job (or firmware without GetActiveJobs).
+    Free,
+    /// Another computer's job holds the scanner.
+    HeldBy(String),
+    /// The WSD service did not answer at all.
+    Silent(Error),
+}
+
+/// Cancel every pending job this client created and report who, if anyone,
+/// still holds the scanner.
+fn wsd_release_own_jobs(transport: &dyn Transport, url: &str) -> Engine {
+    let listed = transport.execute(wsd::request(
+        url,
+        wsd::ACTION_GET_ACTIVE_JOBS,
+        wsd::get_active_jobs_xml(url),
+        WSD_JOB_ADMIN_TIMEOUT,
+    ));
+    let xml = match listed {
+        Ok(r) => r.text(),
+        Err(e @ (Error::Transport { .. } | Error::Timeout(_))) => return Engine::Silent(e),
+        Err(_) => return Engine::Free,
     };
-    let retrieve_xml = wsd::retrieve_image_xml(&url, &created.job_id, &created.job_token);
+    let mut held_by = None;
+    for job in wsd::parse_active_jobs(&xml) {
+        if job.is_ours() {
+            wsd_cancel(transport, url, &job.id);
+        } else if held_by.is_none() {
+            held_by = Some(job.id);
+        }
+    }
+    held_by.map_or(Engine::Free, Engine::HeldBy)
+}
+
+fn wsd_cancel(transport: &dyn Transport, url: &str, job_id: &str) {
+    let _ = transport.execute(wsd::request(
+        url,
+        wsd::ACTION_CANCEL,
+        wsd::cancel_job_xml(url, job_id),
+        WSD_JOB_ADMIN_TIMEOUT,
+    ));
+}
+
+fn wsd_retrieve(
+    transport: &dyn Transport,
+    url: &str,
+    req: &ScanRequest,
+    created: &soap::CreatedJob,
+) -> Result<ScanOutput> {
+    let retrieve_xml = wsd::retrieve_image_xml(url, &created.job_id, &created.job_token);
     let mut last = None;
     for _ in 0..2 {
         match transport.execute(wsd::request(
-            &url,
+            url,
             wsd::ACTION_RETRIEVE,
             retrieve_xml.clone(),
-            WSD_RETRIEVE_TIMEOUT,
+            wsd_retrieve_timeout(req.dpi),
         )) {
             Ok(r) => {
                 let raw = wsd::extract_image(&r.body)?;
@@ -606,8 +728,9 @@ mod tests {
         assert_eq!(SOAP_JOBINFO_TIMEOUT, Duration::from_secs(4));
         assert_eq!(SOAP_JOBINFO_DEADLINE, Duration::from_secs(20));
         assert_eq!(SOAP_RETRIEVE_TIMEOUT, Duration::from_secs(20));
-        assert_eq!(WSD_CREATE_TIMEOUT, Duration::from_secs(8));
-        assert!(WSD_RETRIEVE_TIMEOUT <= Duration::from_secs(90));
+        assert!(WSD_CREATE_TIMEOUT >= Duration::from_secs(30));
+        assert!(wsd_retrieve_timeout(300) <= Duration::from_secs(90));
+        assert!(wsd_retrieve_timeout(600) >= Duration::from_secs(120));
     }
 
     #[test]

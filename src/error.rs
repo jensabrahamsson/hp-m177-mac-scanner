@@ -32,6 +32,10 @@ pub enum Error {
     #[error("scan job timed out after {0:?}")]
     Timeout(std::time::Duration),
 
+    /// Another computer's job (or the MFP's own copy/scan) holds the scanner.
+    #[error("the scanner is busy with another job; try again when it is idle ({0})")]
+    ScannerBusy(String),
+
     #[error("ADF is empty")]
     AdfEmpty,
 

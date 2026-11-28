@@ -38,9 +38,11 @@ firmware advertises `_ipp._tcp` (print) and `_scanner._tcp` → port **8289**
 (HP SOAP), but **not** `_uscan._tcp` (eSCL / AirScan). It also serves
 `GET /eSCL/ScannerCapabilities` and `GET /eSCL/ScannerStatus`, yet
 `POST /eSCL/ScanJobs` returns **404**. Jobs use HP SOAP on **TCP 8289**
-(DIME JPEG) when that service answers. If SOAP times out, returns Error 4
-or Error 13 after a few retries, or yields no pixels, `scan()` falls back
-to **WSD Scan** on **TCP 3911** (`dib` / BMP).
+(DIME JPEG) when that service answers. If SOAP times out, faults (this
+firmware answers CreateScanJob with gSOAP Error 4 / Error 13), or yields no
+pixels, `scan()` falls back to **WSD Scan** on **TCP 3911** (`dib` / BMP).
+Jobs the client left behind on the scanner are cancelled automatically, so
+an interrupted scan no longer forces a printer restart.
 
 `scan()` probes **native eSCL jobs first**, then HP SOAP on **TCP 8289**, then
 **WSD** on **TCP 3911**. The AirScan bridge advertises the **probed**

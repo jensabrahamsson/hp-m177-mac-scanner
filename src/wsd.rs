@@ -16,6 +16,13 @@ pub const ACTION_CREATE: &str =
     "http://schemas.microsoft.com/windows/2006/08/wdp/scan/CreateScanJob";
 pub const ACTION_RETRIEVE: &str =
     "http://schemas.microsoft.com/windows/2006/08/wdp/scan/RetrieveImage";
+pub const ACTION_GET_ACTIVE_JOBS: &str =
+    "http://schemas.microsoft.com/windows/2006/08/wdp/scan/GetActiveJobs";
+pub const ACTION_CANCEL: &str = "http://schemas.microsoft.com/windows/2006/08/wdp/scan/CancelJob";
+/// `JobName` / `JobOriginatingUserName` on every job this client creates.
+/// Jobs carrying it are ours to cancel; anything else belongs to another
+/// computer and is never touched.
+pub const JOB_OWNER: &str = "hp-m177";
 pub const ACTION_TRANSFER_GET: &str = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Get";
 
 pub fn scanner_url(host: &str, port: u16) -> String {
@@ -55,8 +62,8 @@ pub fn create_scan_job_xml(to: &str, req: &ScanRequest) -> String {
     let inner = format!(
         r#"<sca:CreateScanJobRequest><sca:ScanTicket>
 <sca:JobDescription>
-<sca:JobName>hp-m177</sca:JobName>
-<sca:JobOriginatingUserName>hp-m177</sca:JobOriginatingUserName>
+<sca:JobName>{owner}</sca:JobName>
+<sca:JobOriginatingUserName>{owner}</sca:JobOriginatingUserName>
 <sca:JobInformation>hp-m177</sca:JobInformation>
 </sca:JobDescription>
 <sca:DocumentParameters>
@@ -77,6 +84,7 @@ pub fn create_scan_job_xml(to: &str, req: &ScanRequest) -> String {
 </sca:MediaFront></sca:MediaSides>
 </sca:DocumentParameters>
 </sca:ScanTicket></sca:CreateScanJobRequest>"#,
+        owner = JOB_OWNER,
         rx = region.x,
         ry = region.y,
         rw = region.width,
@@ -96,6 +104,52 @@ pub fn retrieve_image_xml(to: &str, job_id: &str, token: &str) -> String {
         token = xml_escape(token)
     );
     envelope(to, ACTION_RETRIEVE, &inner)
+}
+
+pub fn get_active_jobs_xml(to: &str) -> String {
+    envelope(to, ACTION_GET_ACTIVE_JOBS, "<sca:GetActiveJobsRequest/>")
+}
+
+pub fn cancel_job_xml(to: &str, job_id: &str) -> String {
+    let inner = format!(
+        "<sca:CancelJobRequest><sca:JobId>{}</sca:JobId></sca:CancelJobRequest>",
+        xml_escape(job_id)
+    );
+    envelope(to, ACTION_CANCEL, &inner)
+}
+
+/// A job the device is still holding (`GetActiveJobs` → `JobSummary`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveJob {
+    pub id: String,
+    pub owner: String,
+    pub state: String,
+}
+
+impl ActiveJob {
+    pub fn is_ours(&self) -> bool {
+        self.owner == JOB_OWNER
+    }
+}
+
+pub fn parse_active_jobs(xml: &str) -> Vec<ActiveJob> {
+    xml.split("JobSummary>")
+        .filter(|chunk| chunk.contains("JobId>"))
+        .filter_map(|chunk| {
+            Some(ActiveJob {
+                id: crate::xmlutil::first_text(chunk, "JobId")?,
+                owner: crate::xmlutil::first_text(chunk, "JobOriginatingUserName")
+                    .or_else(|| crate::xmlutil::first_text(chunk, "JobName"))
+                    .unwrap_or_default(),
+                state: crate::xmlutil::first_text(chunk, "JobState").unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+/// Live fault while another job holds the scan engine.
+pub fn is_not_accepting_jobs(detail: &str) -> bool {
+    detail.contains("NotAcceptingJobs")
 }
 
 pub fn content_type(action: &str) -> String {
@@ -221,6 +275,19 @@ mod tests {
         assert!(xml.contains(">300<"));
         assert!(xml.contains(WSD_SCAN_NS));
         assert!(xml.contains(ACTION_CREATE));
+    }
+
+    #[test]
+    fn live_active_jobs_fixtures_parse() {
+        let pending = parse_active_jobs(include_str!("../fixtures/live/wsd-GetActiveJobs-pending.xml"));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "135");
+        assert_eq!(pending[0].state, "Pending");
+        assert!(pending[0].is_ours());
+        assert!(parse_active_jobs(include_str!("../fixtures/live/wsd-GetActiveJobs-empty.xml")).is_empty());
+        assert!(is_not_accepting_jobs(include_str!(
+            "../fixtures/live/wsd-CreateScanJob-NotAcceptingJobs.xml"
+        )));
     }
 
     #[test]

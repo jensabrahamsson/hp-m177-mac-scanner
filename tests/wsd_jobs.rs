@@ -1,0 +1,105 @@
+//! WSD job lifecycle against a fake that behaves like the live M177fw:
+//! a job exists from the moment CreateScanJob arrives, a pending job blocks
+//! every new CreateScanJob (~10 s, then `ServerErrorNotAcceptingJobs`), and
+//! only RetrieveImage or CancelJob releases it. Before this was handled, one
+//! abandoned job made every later scan time out until the MFP was restarted.
+
+use hp_m177::fake::{FakeDevice, FakeOptions};
+use hp_m177::imagefmt;
+use hp_m177::model::{ColorMode, DeviceRecord, JobProtocol, OutputFormat, ScanRequest, ScanSource};
+use hp_m177::scan;
+use hp_m177::transport::UreqTransport;
+use std::time::{Duration, Instant};
+
+/// The live device record: SOAP on 8289 (whose CreateScanJob faults on this
+/// firmware), so every job really runs on WSD.
+fn live_like(opts: FakeOptions) -> (FakeDevice, DeviceRecord) {
+    let fake = FakeDevice::start_with(FakeOptions {
+        soap_create_fault: true,
+        ..opts
+    })
+    .unwrap();
+    let rec = DeviceRecord {
+        id: "m177".into(),
+        name: "M177fw".into(),
+        host: fake.host(),
+        job: JobProtocol::Soap { port: fake.port() },
+        has_escl_caps: true,
+        has_platen: true,
+        has_adf: true,
+        uuid: None,
+    };
+    (fake, rec)
+}
+
+fn platen(dpi: u32) -> ScanRequest {
+    ScanRequest {
+        source: ScanSource::Platen,
+        color: ColorMode::Color,
+        dpi,
+        format: OutputFormat::Jpeg,
+        output: None,
+        region: None,
+    }
+}
+
+#[test]
+fn job_left_behind_by_an_earlier_run_does_not_block_the_next_scan() {
+    let (fake, rec) = live_like(FakeOptions {
+        pending_wsd_jobs: vec!["hp-m177".into()],
+        ..FakeOptions::default()
+    });
+    let started = Instant::now();
+    let out = scan(&UreqTransport::default(), &rec, &platen(300))
+        .expect("scan must clear our own stale job instead of timing out");
+    assert!(imagefmt::is_jpeg(&out.bytes));
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "must not sit through the ~10 s blocked CreateScanJob: {:?}",
+        started.elapsed()
+    );
+    assert!(fake.active_wsd_jobs().is_empty(), "no job may be left on the device");
+}
+
+#[test]
+fn slow_create_while_the_scanner_calibrates_is_waited_for() {
+    // Live: switching to 600 dpi or waking from sleep holds CreateScanJob
+    // 6–10+ s. Giving up there leaves a pending job that wedges the MFP.
+    let (fake, rec) = live_like(FakeOptions {
+        wsd_create_delay_ms: 12_000,
+        ..FakeOptions::default()
+    });
+    let out = scan(&UreqTransport::default(), &rec, &platen(600))
+        .expect("calibration delay must not be a timeout");
+    assert!(imagefmt::is_jpeg(&out.bytes));
+    assert!(fake.active_wsd_jobs().is_empty(), "no job may be left on the device");
+}
+
+#[test]
+fn someone_elses_job_is_never_cancelled() {
+    let (fake, rec) = live_like(FakeOptions {
+        pending_wsd_jobs: vec!["OFFICE-PC".into()],
+        ..FakeOptions::default()
+    });
+    let err = scan(&UreqTransport::default(), &rec, &platen(300))
+        .expect_err("scanner is held by another computer's job");
+    let msg = err.to_string().to_ascii_lowercase();
+    assert!(msg.contains("busy"), "error must say the scanner is busy: {err}");
+    let left = fake.active_wsd_jobs();
+    assert_eq!(left.len(), 1, "the other computer's job must survive");
+    assert_eq!(left[0].user, "OFFICE-PC");
+}
+
+#[test]
+fn failed_retrieve_cancels_its_job() {
+    let (fake, rec) = live_like(FakeOptions {
+        hang_wsd_retrieve: true,
+        ..FakeOptions::default()
+    });
+    let _ = scan(&UreqTransport::default(), &rec, &platen(100));
+    assert!(
+        fake.active_wsd_jobs().is_empty(),
+        "an abandoned retrieve must cancel its job: {:?}",
+        fake.active_wsd_jobs()
+    );
+}

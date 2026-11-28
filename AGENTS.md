@@ -51,8 +51,13 @@ Installs CLI tools to `~/.cargo/bin` and the app bundle to
 - English only in docs, comments, and user-visible strings.
 - No personal names, emails, machine-specific home paths, or private notes
   in files that are committed.
-- Prefer a short timeout on HP SOAP (TCP 8289). Retry SOAP Error 13 a few
-  times (device busy), then fall back to WSD 3911 rather than hanging the GUI.
+- Prefer a short timeout on HP SOAP (TCP 8289), then fall back to WSD 3911.
+  gSOAP Error 13 is `SOAP_NO_METHOD` and Error 4 is `SOAP_TYPE`: neither
+  means "busy", so neither is retried.
+- Never leave a WSD job on the device. The MFP keeps a job from the moment
+  CreateScanJob arrives (even if the client gave up waiting) until
+  RetrieveImage or CancelJob, and refuses every new job meanwhile. Do not
+  shorten the WSD CreateScanJob timeout below the calibration time.
 
 ## Useful environment variables
 
@@ -63,17 +68,20 @@ Installs CLI tools to `~/.cargo/bin` and the app bundle to
 | `HP_M177_BRIDGE` | `hp-m177-bridge` path used by Add Scanner to macOS |
 | `HP_M177_NATIVE_GUI` | Override for the compiled Swift binary |
 | `HP_M177_FAKE` | Host for `hp-m177-gui --smoke` |
+| `HP_M177_TRACE` | `1`: log every HTTP call (time, action, outcome) to stderr; `2`: full error bodies |
 
 Do not point Cargo, Rustup, or the user home at a scratch directory.
 
 ## Protocol reminders
 
 - Live firmware: `GET /eSCL/ScannerCapabilities` is 200; `POST /eSCL/ScanJobs`
-  is 404. Jobs historically run on SOAP 8289 (CreateScanJob 8s, GetJobInfo
-  deadline 20s, RetrieveImage 20s). When that service is wedged (timeout,
-  Error 4, Error 13 after retries, empty image), WSD
-  `POST http://<host>:3911/scanner` with format `dib` returns BMP via
-  MTOM/XOP (create 8s, retrieve 90s).
+  is 404. SOAP 8289 is tried first (CreateScanJob 8s, GetJobInfo deadline
+  20s, RetrieveImage 20s), but on this firmware its CreateScanJob faults
+  (Error 4 / Error 13), so real jobs run on WSD
+  `POST http://<host>:3911/scanner` with format `dib` (BMP via MTOM/XOP).
+  WSD CreateScanJob is answered only after warm-up / calibration (live 6–10+
+  s on a resolution change), so it waits up to 60 s; RetrieveImage scales
+  with dpi (60 s to 300 dpi, 180 s at 600). See `docs/PROTOCOL.md`.
 - SOAP CreateScanJob tag layout must match this firmware (see `src/soap.rs`).
   A wrong wrapper returns gSOAP Error 4.
 - On macOS, advertise `_uscan._tcp` with `dns-sd -R` so `dns-sd -B` can see it.
