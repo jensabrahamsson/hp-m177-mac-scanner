@@ -148,4 +148,73 @@ mod tests {
         assert_eq!(first_text(xml, "ScanElements").as_deref(), None);
         assert!(contains_local(xml, "ScanElements"));
     }
+
+    #[test]
+    fn local_name_strips_any_prefix() {
+        assert_eq!(local_name("wscn:JobId"), "JobId");
+        assert_eq!(local_name("JobId"), "JobId");
+        assert_eq!(local_name("a:b:JobId"), "JobId");
+        assert_eq!(local_name(""), "");
+    }
+
+    #[test]
+    fn texts_skip_declarations_comments_and_doctype() {
+        let xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<!DOCTYPE env>",
+            "<!-- <JobId>commented</JobId> -->",
+            "<s:Envelope xmlns:s=\"x\">",
+            "<s:Body><wscn:JobId>42</wscn:JobId>",
+            "<Empty/><JobId attr='1'>  43  </JobId>",
+            "</s:Body></s:Envelope>"
+        );
+        assert_eq!(texts_named(xml, "JobId"), ["42", "43"]);
+        assert_eq!(first_text(xml, "JobId").as_deref(), Some("42"));
+        assert_eq!(first_text(xml, "Missing"), None);
+        // Self-closing elements carry no text and do not open a scope.
+        assert!(texts_named(xml, "Empty").is_empty());
+    }
+
+    #[test]
+    fn texts_ignore_mismatched_close_and_stop_on_truncation() {
+        // A stray close tag does not pop the open element.
+        let xml = "<A>one</B><A>two</A>";
+        assert_eq!(texts_named(xml, "A"), ["one", "two"]);
+        // Truncated tag: parse what came before, then stop.
+        assert_eq!(texts_named("<A>x</A><B", "A"), ["x"]);
+        // Unterminated comment / PI / doctype fall through without panicking.
+        assert!(texts_named("<!-- never closed <A>x</A>", "A").is_empty());
+        assert!(texts_named("<?pi never closed", "A").is_empty());
+        assert!(texts_named("<!DOCTYPE", "A").is_empty());
+        // Text after the last tag is never attributed to an element.
+        assert!(texts_named("<A>", "A").is_empty());
+    }
+
+    #[test]
+    fn contains_local_matches_prefixed_default_and_rejects_absent() {
+        assert!(contains_local("<JobStatus/>", "JobStatus"));
+        assert!(contains_local("<wscn:JobStatus>x</wscn:JobStatus>", "JobStatus"));
+        assert!(contains_local("<a:b:JobStatus/>", "JobStatus"));
+        assert!(!contains_local("<JobStatusX/>", "JobState"));
+        assert!(!contains_local("plain text", "JobStatus"));
+    }
+
+    #[test]
+    fn attr_on_reads_first_matching_element_with_either_quote() {
+        let xml = concat!(
+            "<?xml version='1.0'?><!-- c --><root>",
+            "</ignored><xop:Include href=\"cid:one\"/>",
+            "<Include href='cid:two'/></root>"
+        );
+        assert_eq!(attr_on(xml, "Include", "href").as_deref(), Some("cid:one"));
+        assert_eq!(
+            attr_on("<x:Include href='cid:two'/>", "Include", "href").as_deref(),
+            Some("cid:two")
+        );
+        assert_eq!(attr_on(xml, "Include", "missing"), None);
+        assert_eq!(attr_on(xml, "Nope", "href"), None);
+        assert_eq!(attr_on("<Include href=\"unterminated/>", "Include", "href"), None);
+        assert_eq!(attr_on("<Include href='x'", "Include", "href"), None);
+        assert_eq!(attr_on("text <", "Include", "href"), None);
+    }
 }
