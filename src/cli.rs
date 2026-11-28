@@ -58,6 +58,15 @@ pub enum Command {
         /// Crop in 1/1000 inch: x,y,width,height
         #[arg(long)]
         region: Option<String>,
+        /// Print `progress: <phase>` lines on stderr while scanning
+        /// (connecting, waiting-for-other-job, warming-up, scanning, saving).
+        #[arg(long)]
+        progress: bool,
+    },
+    /// Cancel jobs this client left on the scanner (never other computers' jobs).
+    Release {
+        #[arg(long)]
+        device: Option<String>,
     },
     /// Probe a host without saving it.
     Probe {
@@ -152,6 +161,7 @@ pub fn run(cli: Cli, store: &mut Store, transport: &dyn Transport, out: &mut dyn
             output,
             device,
             region,
+            progress,
         } => {
             let rec = match device {
                 Some(id) => store.get(&id)?,
@@ -166,7 +176,13 @@ pub fn run(cli: Cli, store: &mut Store, transport: &dyn Transport, out: &mut dyn
                 region: region.as_deref().map(ScanRegion::parse).transpose()?,
             };
             let dest = output.unwrap_or_else(|| default_scan_path(req.format));
-            let scanned = scan::scan(transport, &rec, &req)?;
+            let scanned = if progress {
+                scan::scan_with_progress(transport, &rec, &req, |p| {
+                    eprintln!("progress: {}", p.token());
+                })?
+            } else {
+                scan::scan(transport, &rec, &req)?
+            };
             let path = scan::write_output(&scanned, &dest)?;
             writeln!(
                 out,
@@ -177,6 +193,15 @@ pub fn run(cli: Cli, store: &mut Store, transport: &dyn Transport, out: &mut dyn
                 scanned.color,
                 scanned.dpi
             )?;
+            Ok(0)
+        }
+        Command::Release { device } => {
+            let rec = match device {
+                Some(id) => store.get(&id)?,
+                None => store.default_device()?,
+            };
+            scan::release_own_jobs(transport, &rec);
+            writeln!(out, "Released hp-m177 jobs on {}", rec.host)?;
             Ok(0)
         }
         Command::Probe {
