@@ -60,3 +60,62 @@ impl GuiApp {
         Ok(path)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::FakeDevice;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p = std::env::temp_dir().join(format!("hp-m177-guiapp-{label}-{n}"));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn scan_before_add_says_how_to_add() {
+        let app = GuiApp::open(temp_dir("noscan")).unwrap();
+        assert!(app.devices().is_empty());
+        let err = app
+            .scan(&UreqTransport::default(), &ScanRequest::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("hp-m177 add"), "{err}");
+    }
+
+    #[test]
+    fn add_lists_device_and_smoke_writes_the_file() {
+        let fake = FakeDevice::start().unwrap();
+        let home = temp_dir("smoke");
+        let host = format!("{}:{}", fake.host(), fake.port());
+        let mut app = GuiApp::open(&home).unwrap();
+        let rec = app.add_scanner(&UreqTransport::default(), &host).unwrap();
+        assert_eq!(app.devices(), std::slice::from_ref(&rec));
+
+        let dest = home.join("out").join("smoke.jpg");
+        let path = GuiApp::smoke(&home, &host, dest.clone()).unwrap();
+        assert_eq!(path, dest);
+        assert!(crate::imagefmt::is_jpeg(&std::fs::read(&dest).unwrap()));
+        assert_eq!(GuiApp::open(&home).unwrap().devices().len(), 1, "same host is upserted");
+    }
+
+    #[test]
+    fn smoke_reports_unreachable_scanner() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let home = temp_dir("dead");
+        let err = GuiApp::smoke(&home, &format!("127.0.0.1:{port}"), home.join("x.jpg"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no usable scan protocol on 127.0.0.1"), "{err}");
+        assert!(!home.join("x.jpg").exists());
+    }
+}

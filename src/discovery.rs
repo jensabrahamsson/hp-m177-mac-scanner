@@ -269,4 +269,48 @@ HP\\032M177fw\\032(hp-m177)._uscan._tcp.local. can be reached at mac-studio.loca
         assert_eq!(host, "mac-studio.local");
         assert_eq!(port, 18090);
     }
+
+    #[test]
+    fn browse_parser_skips_headers_removals_other_types_and_dupes() {
+        let browse = "\
+Browsing for _ipp._tcp.local.\n\
+DATE: ---Sat 28 Nov 2026---\n\
+Timestamp     A/R    Flags  if Domain               Service Type         Instance Name\n\
+22:00:18.863  Rmv        0  16 local.               _ipp._tcp.           Gone Printer\n\
+22:00:18.863  Add        3  16 local.               _uscan._tcp.         Not Ipp\n\
+22:00:18.863  Add        3  16 local.               _ipp._tcp.           local\n\
+22:00:18.863  Add        3  16 local.               _ipp._tcp.           \n\
+22:00:18.863  Add        3  16 local.               _ipp._tcp.           Office\\032Laser\n\
+22:00:18.863  Add        3  18 local.               _ipp._tcp.           Office\\032Laser\n";
+        assert_eq!(parse_browse_instances(browse, "_ipp._tcp"), ["Office\\032Laser"]);
+        assert!(parse_browse_instances("", "_ipp._tcp").is_empty());
+        assert_eq!(unescape_dnssd("Office\\032Laser"), "Office Laser");
+        assert_eq!(unescape_dnssd("HP\\ Color"), "HP Color");
+        assert_eq!(dns_sd_type("_uscan._tcp.local."), "_uscan._tcp");
+        assert_eq!(dns_sd_type("_ipp._tcp."), "_ipp._tcp");
+    }
+
+    #[test]
+    fn resolve_parser_rejects_incomplete_answers() {
+        assert_eq!(parse_resolve_host_port("Lookup HP._ipp._tcp.local\n"), None);
+        assert_eq!(parse_resolve_host_port("x can be reached at \n"), None);
+        assert_eq!(parse_resolve_host_port("x can be reached at host.local.\n"), None);
+        assert_eq!(parse_resolve_host_port("x can be reached at host.local.:http\n"), None);
+        assert_eq!(parse_resolve_host_port("x can be reached at .:631\n"), None);
+        assert_eq!(
+            parse_resolve_host_port("x can be reached at 192.168.1.9:631 (interface 4)"),
+            Some(("192.168.1.9".into(), 631))
+        );
+    }
+
+    #[test]
+    fn m177_classifier_also_matches_on_host_name() {
+        let by_host = DiscoveredDevice {
+            name: "Printer".into(),
+            host: "npi-M177FW.local".into(),
+            service: "_uscan._tcp.local.".into(),
+            port: 8080,
+        };
+        assert!(likely_m177(&by_host));
+    }
 }
