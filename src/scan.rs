@@ -28,19 +28,85 @@ const WSD_JOB_ADMIN_TIMEOUT: Duration = Duration::from_secs(5);
 const SOAP_BUSY_RETRIES: u32 = 3;
 const SOAP_BUSY_WAIT: Duration = Duration::from_millis(800);
 
+/// What the scanner is doing right now, for status text in the CLI / GUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    /// Talking to the device, clearing leftovers.
+    Connecting,
+    /// Another computer's job holds the scanner.
+    WaitingForOtherJob,
+    /// Job sent; the MFP warms the lamp and calibrates before it answers.
+    WarmingUp,
+    /// The scan head is moving and the image is streaming in.
+    Scanning,
+    /// Converting and writing the file.
+    Saving,
+}
+
+impl Progress {
+    /// Stable token for `hp-m177 scan --progress` (`progress: <token>`).
+    pub fn token(self) -> &'static str {
+        match self {
+            Progress::Connecting => "connecting",
+            Progress::WaitingForOtherJob => "waiting-for-other-job",
+            Progress::WarmingUp => "warming-up",
+            Progress::Scanning => "scanning",
+            Progress::Saving => "saving",
+        }
+    }
+}
+
+thread_local! {
+    static PROGRESS: std::cell::RefCell<Option<Box<dyn Fn(Progress)>>> = std::cell::RefCell::new(None);
+}
+
+fn report(p: Progress) {
+    PROGRESS.with(|cell| {
+        if let Some(sink) = cell.borrow().as_ref() {
+            sink(p);
+        }
+    });
+}
+
+/// `scan()` that reports each phase to `on_progress` (same thread).
+pub fn scan_with_progress(
+    transport: &dyn Transport,
+    device: &DeviceRecord,
+    req: &ScanRequest,
+    on_progress: impl Fn(Progress) + 'static,
+) -> Result<ScanOutput> {
+    let previous = PROGRESS.with(|cell| cell.replace(Some(Box::new(on_progress))));
+    let result = scan(transport, device, req);
+    PROGRESS.with(|cell| *cell.borrow_mut() = previous);
+    result
+}
+
+/// Cancel every job this client left on the device (never anyone else's).
+pub fn release_own_jobs(transport: &dyn Transport, device: &DeviceRecord) {
+    let mut ports = vec![DEFAULT_WSD_PORT];
+    match device.job {
+        JobProtocol::Soap { port } | JobProtocol::Wsd { port } | JobProtocol::Escl { port } => {
+            ports.insert(0, port)
+        }
+    }
+    ports.dedup();
+    for p in ports {
+        let _ = wsd_release_own_jobs(transport, &wsd::scanner_url(&device.host, p));
+    }
+}
+
 pub fn scan(
     transport: &dyn Transport,
     device: &DeviceRecord,
     req: &ScanRequest,
 ) -> Result<ScanOutput> {
     req.validate()?;
+    report(Progress::Connecting);
     match &device.job {
         JobProtocol::Soap { port } => {
             // SOAP and WSD share one scan engine: a job we left pending on
             // WSD shows up as "Processing/Busy" here and blocks SOAP too.
-            for wsd_port in [*port, DEFAULT_WSD_PORT] {
-                let _ = wsd_release_own_jobs(transport, &wsd::scanner_url(&device.host, wsd_port));
-            }
+            release_own_jobs(transport, device);
             soap_then_wsd(transport, &device.host, *port, req)
         }
         JobProtocol::Escl { port } => match escl_scan(transport, &device.host, *port, req) {
@@ -179,8 +245,10 @@ fn soap_scan(
     }
     wait_until_idle(transport, host, port);
     let url = format!("http://{host}:{port}/");
+    report(Progress::WarmingUp);
     let created = create_job_retrying(transport, &url, req)?;
     wait_for_job(transport, &url, &created.job_id)?;
+    report(Progress::Scanning);
     let mut pages: Vec<Vec<u8>> = Vec::new();
     loop {
         match retrieve(transport, &url, &created.job_id, &created.job_token) {
@@ -207,6 +275,7 @@ fn soap_scan(
         return Err(Error::protocol("RetrieveImage returned no image data"));
     }
     let _ = cancel_job(transport, &url, &created.job_id);
+    report(Progress::Saving);
     finalize(pages, req)
 }
 
@@ -453,6 +522,7 @@ fn escl_scan(
     port: u16,
     req: &ScanRequest,
 ) -> Result<ScanOutput> {
+    report(Progress::WarmingUp);
     let base = format!("http://{host}:{port}/eSCL");
     let body = crate::escl::scan_settings_xml(req);
     let resp = transport
@@ -583,12 +653,14 @@ fn wsd_create_when_free(
             Engine::Silent(e) => return Err(e),
         };
         if let Some(other) = foreign {
+            report(Progress::WaitingForOtherJob);
             if busy_since.elapsed() >= WSD_BUSY_DEADLINE {
                 return Err(Error::ScannerBusy(format!("job {other} is still pending")));
             }
             thread::sleep(WSD_BUSY_POLL);
             continue;
         }
+        report(Progress::WarmingUp);
         let xml = wsd::create_scan_job_xml(url, req);
         let answer = match transport.execute(wsd::request(url, wsd::ACTION_CREATE, xml, WSD_CREATE_TIMEOUT)) {
             Ok(r) => r.text(),
@@ -601,6 +673,7 @@ fn wsd_create_when_free(
             }
         };
         if wsd::is_not_accepting_jobs(&answer) {
+            report(Progress::WaitingForOtherJob);
             if busy_since.elapsed() >= WSD_BUSY_DEADLINE {
                 return Err(Error::ScannerBusy("the scanner is not accepting jobs".into()));
             }
@@ -662,6 +735,7 @@ fn wsd_retrieve(
 ) -> Result<ScanOutput> {
     let retrieve_xml = wsd::retrieve_image_xml(url, &created.job_id, &created.job_token);
     let mut last = None;
+    report(Progress::Scanning);
     for _ in 0..2 {
         match transport.execute(wsd::request(
             url,
@@ -670,6 +744,7 @@ fn wsd_retrieve(
             wsd_retrieve_timeout(req.dpi),
         )) {
             Ok(r) => {
+                report(Progress::Saving);
                 let raw = wsd::extract_image(&r.body)?;
                 let jpeg = normalize_image(raw, req.color)?;
                 return finalize(vec![jpeg], req);

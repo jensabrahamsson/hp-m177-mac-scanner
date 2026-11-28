@@ -103,3 +103,60 @@ fn failed_retrieve_cancels_its_job() {
         fake.active_wsd_jobs()
     );
 }
+
+// ---- CLI contract used by the AppKit window --------------------------------
+
+fn hp_m177() -> std::process::Command {
+    std::process::Command::new(env!("CARGO_BIN_EXE_hp-m177"))
+}
+
+fn home_with(rec: &DeviceRecord) -> std::path::PathBuf {
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let home = std::env::temp_dir().join(format!("hp-m177-wsdjobs-{n}"));
+    let mut store = hp_m177::Store::open(&home).unwrap();
+    store.upsert(rec.clone()).unwrap();
+    home
+}
+
+#[test]
+fn cli_scan_progress_names_each_phase_in_order() {
+    let (_fake, rec) = live_like(FakeOptions::default());
+    let home = home_with(&rec);
+    let dest = home.join("p.jpg");
+    let out = hp_m177()
+        .env("HP_M177_HOME", &home)
+        .args(["scan", "--progress", "--dpi", "100", "--output", dest.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    let phases: Vec<&str> = err
+        .lines()
+        .filter_map(|l| l.strip_prefix("progress: "))
+        .collect();
+    let pos = |p: &str| phases.iter().position(|x| *x == p).unwrap_or_else(|| panic!("missing {p} in {phases:?}"));
+    assert!(pos("connecting") < pos("warming-up"));
+    assert!(pos("warming-up") < pos("scanning"));
+    assert!(pos("scanning") < pos("saving"));
+}
+
+#[test]
+fn cli_release_cancels_only_our_jobs() {
+    let (fake, rec) = live_like(FakeOptions {
+        pending_wsd_jobs: vec!["hp-m177".into(), "OFFICE-PC".into()],
+        ..FakeOptions::default()
+    });
+    let home = home_with(&rec);
+    let out = hp_m177()
+        .env("HP_M177_HOME", &home)
+        .arg("release")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let left = fake.active_wsd_jobs();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].user, "OFFICE-PC");
+}
