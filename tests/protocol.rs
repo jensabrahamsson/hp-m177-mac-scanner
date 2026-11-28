@@ -97,7 +97,7 @@ fn add_by_address_persists_usable_record() {
     assert_eq!(
         hp_m177::model::airscan_instance_name(&rec.name),
         hp_m177::APP_DISPLAY_NAME,
-        "M177fw Image Capture instance must not change in 0.3.0"
+        "M177fw Image Capture instance must not change across releases"
     );
     let reopened = Store::open(store.path.parent().unwrap()).unwrap();
     let again = reopened.get(&rec.id).unwrap();
