@@ -275,3 +275,54 @@ fn text_fallback_ui_adds_lists_and_scans() {
     let out = interactive(&u2, &["--host", &dead_host()], "exit\n");
     assert!(out.contains("add failed: no usable scan protocol"), "{out}");
 }
+
+/// Shell script standing in for the external AppKit helper: prints what it
+/// was given and exits 3, so forwarding and exit codes are observable.
+fn stand_in_helper(u: &User) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = u.root.join("stand-in-native-gui.sh");
+    std::fs::write(
+        &p,
+        "#!/bin/sh\necho \"args:$*\"\necho \"bin:$HP_M177_BIN\"\nexit 3\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+#[test]
+fn native_helper_gets_forwarded_args_bin_path_and_exit_code() {
+    let u = User::new("forward");
+    let helper = stand_in_helper(&u);
+    let hp = Path::new(GUI).parent().unwrap().join("hp-m177");
+    let run = |args: &[&str]| {
+        let out = u
+            .cmd()
+            .env("HP_M177_NATIVE_GUI", &helper)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "helper exit code is passed through");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let bin_line = format!("bin:{}\n", hp.display());
+    assert_eq!(
+        run(&["exec", "scan", "--dpi", "600"]),
+        format!("args:--exec scan --dpi 600\n{bin_line}")
+    );
+    assert_eq!(run(&["--layout-check"]), format!("args:--layout-check\n{bin_line}"));
+    // No flags: the window app itself is launched (here, the stand-in).
+    assert_eq!(run(&[]), format!("args:\n{bin_line}"));
+
+    // A missing override is skipped, not an error by itself.
+    if !native_helper_reachable() {
+        let out = u
+            .cmd()
+            .env("HP_M177_NATIVE_GUI", u.root.join("missing"))
+            .arg("--layout-check")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("native AppKit helper not found"));
+    }
+}
