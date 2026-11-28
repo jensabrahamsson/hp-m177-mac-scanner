@@ -395,4 +395,66 @@ mod tests {
         let jpeg = imagefmt::raster_to_jpeg(&bmp).expect("BMP to JPEG");
         assert!(imagefmt::is_jpeg(&jpeg));
     }
+
+    fn jpeg() -> Vec<u8> {
+        imagefmt::rgb_to_jpeg(&[10u8, 20, 30].repeat(4), 2, 2, 80).unwrap()
+    }
+
+    #[test]
+    fn extract_handles_every_body_shape_firmware_sends() {
+        let bmp = imagefmt::solid_bmp_bgra(2, 2, 0, 0, 255);
+        // Raw bodies.
+        assert_eq!(extract_image(&jpeg()).unwrap(), jpeg());
+        let mut padded = bmp.clone();
+        padded.extend_from_slice(b"\r\n--trailer--");
+        assert_eq!(extract_image(&padded).unwrap(), bmp, "bfSize clips the trailer");
+        // MTOM part carrying a JPEG.
+        let mut mtom = b"--b\r\nContent-Type: image/jpeg\r\n\r\n".to_vec();
+        mtom.extend_from_slice(&jpeg());
+        mtom.extend_from_slice(b"\r\n--b--");
+        assert_eq!(extract_image(&mtom).unwrap(), jpeg());
+        // No part headers: find the BMP or JPEG magic in the body.
+        let mut bare = b"<xml/>".to_vec();
+        bare.extend_from_slice(&bmp);
+        assert_eq!(extract_image(&bare).unwrap(), bmp);
+        let mut bare = b"<xml/>".to_vec();
+        bare.extend_from_slice(&jpeg());
+        assert_eq!(extract_image(&bare).unwrap(), jpeg());
+        let err = extract_image(b"<Envelope>no image</Envelope>").unwrap_err();
+        assert!(err.to_string().contains("no BMP or JPEG"), "{err}");
+    }
+
+    #[test]
+    fn clip_bmp_rejects_truncated_and_keeps_headerless_dib() {
+        let bmp = imagefmt::solid_bmp_bgra(2, 2, 0, 0, 255);
+        let dib = bmp[14..].to_vec();
+        assert!(imagefmt::is_dib(&dib));
+        assert_eq!(clip_bmp(&dib).unwrap(), dib);
+        assert!(clip_bmp(b"BM\x01").is_err());
+        assert!(clip_bmp(b"BM\x00\x00\x00\x00").is_err(), "bfSize 0 and < 54 bytes");
+        // bfSize larger than what arrived: keep what we have.
+        let mut short = bmp.clone();
+        short[2..6].copy_from_slice(&10_000u32.to_le_bytes());
+        assert_eq!(clip_bmp(&short).unwrap(), short);
+    }
+
+    #[test]
+    fn owner_with_a_non_numeric_pid_is_not_ours() {
+        let job = ActiveJob {
+            id: "1".into(),
+            owner: format!("{JOB_OWNER}/{}/not-a-pid", machine_id()),
+            state: "Pending".into(),
+        };
+        assert!(!job.is_abandoned_by_us());
+        let ours = ActiveJob {
+            owner: job_owner(),
+            ..job.clone()
+        };
+        assert!(ours.is_abandoned_by_us(), "own pid under the scan lock is a leftover");
+        let other_program = ActiveJob {
+            owner: "OFFICE-PC".into(),
+            ..job
+        };
+        assert!(!other_program.is_abandoned_by_us());
+    }
 }

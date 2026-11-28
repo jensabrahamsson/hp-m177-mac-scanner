@@ -440,5 +440,44 @@ mod tests {
         );
         let empty = r#"<ScanElements><MakeAndModel>   </MakeAndModel></ScanElements>"#;
         assert_eq!(parse_make_and_model(empty), None);
+        // Model alone, when manufacturer + model does not read as a product.
+        let model_only = r#"<ScanElements><Model>OfficeJet 250</Model></ScanElements>"#;
+        assert_eq!(parse_make_and_model(model_only).as_deref(), Some("OfficeJet 250"));
+        let unknown = r#"<ScanElements><MakeAndModel>Unknown</MakeAndModel><Model>x</Model></ScanElements>"#;
+        assert_eq!(parse_make_and_model(unknown), None);
+    }
+
+    #[test]
+    fn job_info_states_and_faults() {
+        let info = |state: &str| JobInfo {
+            job_id: "1".into(),
+            state: state.into(),
+            scans_completed: 0,
+        };
+        assert!(info("Completed").finished());
+        assert!(info("Aborted").finished());
+        assert!(!info("Pending").finished());
+        assert!(!info("Pending").image_ready());
+        let fault = r#"<Envelope><Fault><Reason><Text>Error 13</Text></Reason></Fault></Envelope>"#;
+        assert!(parse_job_info(fault).unwrap_err().to_string().contains("Error 13"));
+    }
+
+    #[test]
+    fn soap_fault_text_from_subcode_reason_or_neither() {
+        let both = r#"<Fault><Value>wscn:ServerErrorInternalError</Value><Text>boom</Text></Fault>"#;
+        assert_eq!(soap_fault(both).as_deref(), Some("wscn:ServerErrorInternalError: boom"));
+        let sub = r#"<Fault><Value>wscn:ClientErrorJobIdNotFound</Value></Fault>"#;
+        assert_eq!(soap_fault(sub).as_deref(), Some("wscn:ClientErrorJobIdNotFound"));
+        assert_eq!(soap_fault("<Fault/>"), None);
+        assert_eq!(soap_fault("<ok/>"), None);
+    }
+
+    #[test]
+    fn job_ticket_falls_back_to_height_and_reads_lineart() {
+        let xml = r#"<InputSource>Platen</InputSource><ColorProcessing>BlackandWhite1</ColorProcessing><Width>8500</Width><Height>150</Height>"#;
+        let t = parse_job_ticket(xml).unwrap();
+        assert_eq!(t.dpi, 150);
+        assert_eq!(t.color, ColorMode::Lineart);
+        assert!(t.region.is_none());
     }
 }
