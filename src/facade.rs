@@ -305,12 +305,10 @@ fn create_job(
                 if let Some(job) = g.jobs.get_mut(&job_id) {
                     match result {
                         Ok(out) => {
-                            job.mime = if out.format == OutputFormat::Pdf
-                                || imagefmt::is_pdf(&out.bytes)
-                            {
-                                "application/pdf".into()
+                            job.mime = if imagefmt::is_pdf(&out.bytes) {
+                                OutputFormat::Pdf.mime().into()
                             } else {
-                                "image/jpeg".into()
+                                out.format.mime().into()
                             };
                             job.body = out.bytes;
                             job.ready = true;
@@ -440,6 +438,188 @@ mod tests {
             ..wsd.clone()
         };
         assert_eq!(soap_probe_ports(&soap), vec![DEFAULT_SOAP_PORT]);
+    }
+
+    /// Raw HTTP/1.0 (no chunking) so 4xx/5xx answers come back as data, like Image Capture sees them.
+    fn http(facade: &EsclFacade, method: &str, path: &str, body: &str) -> (u16, String, Vec<u8>) {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(facade.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(
+            s,
+            "{method} {path} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\nContent-Type: text/xml\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+        let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let ctype = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-type").then(|| v.trim().to_string())
+            })
+            .unwrap_or_default();
+        (status, ctype, raw[split + 4..].to_vec())
+    }
+
+    fn device_at(host: &str, job: JobProtocol) -> DeviceRecord {
+        DeviceRecord {
+            id: "t".into(),
+            name: PRODUCT_NAME.into(),
+            host: host.into(),
+            job,
+            has_escl_caps: true,
+            has_platen: true,
+            has_adf: true,
+            uuid: None,
+        }
+    }
+
+    fn closed_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    fn settings(format: OutputFormat) -> String {
+        escl::scan_settings_xml(&crate::model::ScanRequest {
+            format,
+            ..crate::model::ScanRequest::default()
+        })
+    }
+
+    fn create(facade: &EsclFacade, body: &str) -> String {
+        let (status, _, payload) = http(facade, "POST", "/eSCL/ScanJobs", body);
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&payload));
+        let text = String::from_utf8_lossy(&payload).into_owned();
+        crate::xmlutil::first_text(&text, "JobUri").expect("JobUri")
+    }
+
+    fn wait_ready(facade: &EsclFacade, job: &str) -> (u16, String, Vec<u8>) {
+        let path = format!("{job}/NextDocument");
+        for _ in 0..400 {
+            let r = http(facade, "GET", &path, "");
+            if !(r.0 == 503 && r.2 == b"processing") {
+                return r;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        panic!("job {job} never finished");
+    }
+
+    #[test]
+    fn unknown_routes_and_jobs_answer_404_and_delete_forgets_jobs() {
+        let facade = EsclFacade::start(None).unwrap();
+        let (status, _, body) = http(&facade, "GET", "/nope?x=1", "");
+        assert_eq!(status, 404);
+        assert_eq!(body, b"not found /nope");
+        let (status, _, body) = http(&facade, "GET", "/eSCL/ScanJobs/missing/NextDocument", "");
+        assert_eq!((status, body.as_slice()), (404, b"unknown job".as_slice()));
+        let (status, _, body) = http(&facade, "GET", "/eSCL/NextDocument", "");
+        assert_eq!((status, body.as_slice()), (404, b"no job".as_slice()));
+        let (status, _, body) = http(&facade, "DELETE", "/eSCL/ScanJobs/missing", "");
+        assert_eq!((status, body.as_slice()), (200, b"ok".as_slice()));
+        let (status, _, _) = http(&facade, "DELETE", "/eSCL/ScanJobs/", "");
+        assert_eq!(status, 200, "a DELETE without a job id is a harmless no-op");
+        // Short paths without the /eSCL prefix are served too.
+        let (status, ctype, caps) = http(&facade, "GET", "/ScannerCapabilities", "");
+        assert_eq!(status, 200);
+        assert!(ctype.starts_with("text/xml"), "{ctype}");
+        let caps = String::from_utf8_lossy(&caps);
+        assert!(caps.contains(PRODUCT_NAME), "default model without a device: {caps}");
+        assert!(caps.contains(escl::DEFAULT_UUID), "{caps}");
+        assert!(capabilities_mention_required_features(&caps));
+        let (status, _, st) = http(&facade, "GET", "/ScannerStatus", "");
+        assert_eq!(status, 200);
+        assert!(String::from_utf8_lossy(&st).contains("ScannerStatus"));
+    }
+
+    #[test]
+    fn scan_job_without_device_is_503_with_advice() {
+        let facade = EsclFacade::start(None).unwrap();
+        let (status, _, body) = http(&facade, "POST", "/eSCL/ScanJobs", &settings(OutputFormat::Jpeg));
+        assert_eq!(status, 503);
+        assert!(String::from_utf8_lossy(&body).contains("hp-m177 add"));
+        // POST to the short path is the same route.
+        let (status, _, _) = http(&facade, "POST", "/ScanJobs", "");
+        assert_eq!(status, 503);
+    }
+
+    #[test]
+    fn job_is_served_once_then_reported_completed() {
+        let fake = crate::fake::FakeDevice::start().unwrap();
+        let facade = EsclFacade::start(Some(device_at(&fake.host(), JobProtocol::Soap { port: fake.port() }))).unwrap();
+        let job = create(&facade, &settings(OutputFormat::Jpeg));
+        let (status, ctype, body) = wait_ready(&facade, &job);
+        assert_eq!(status, 200);
+        assert_eq!(ctype, "image/jpeg");
+        assert!(imagefmt::is_jpeg(&body));
+        let (status, _, body) = http(&facade, "GET", &format!("{job}/NextDocument"), "");
+        assert_eq!((status, body.as_slice()), (404, b"no more documents".as_slice()));
+        let (_, _, st) = http(&facade, "GET", "/eSCL/ScannerStatus", "");
+        let st = String::from_utf8_lossy(&st);
+        assert!(st.contains("Completed"), "{st}");
+        // DELETE drops it from the status job list.
+        let (status, _, _) = http(&facade, "DELETE", &job, "");
+        assert_eq!(status, 200);
+        let (_, _, st) = http(&facade, "GET", "/eSCL/ScannerStatus", "");
+        assert!(!String::from_utf8_lossy(&st).contains("Completed"));
+    }
+
+    #[test]
+    fn tiff_job_is_served_as_image_tiff() {
+        let fake = crate::fake::FakeDevice::start().unwrap();
+        let facade = EsclFacade::start(Some(device_at(&fake.host(), JobProtocol::Soap { port: fake.port() }))).unwrap();
+        let job = create(&facade, &settings(OutputFormat::Tiff));
+        let (status, ctype, body) = wait_ready(&facade, &job);
+        assert_eq!(status, 200);
+        assert!(imagefmt::is_tiff(&body), "TIFF requested, TIFF delivered");
+        assert_eq!(ctype, "image/tiff", "Content-Type must match the TIFF body");
+    }
+
+    #[test]
+    fn failed_scan_is_503_with_reason_and_aborted_in_status() {
+        let port = closed_port();
+        let facade = EsclFacade::start(Some(device_at("127.0.0.1", JobProtocol::Soap { port }))).unwrap();
+        let job = create(&facade, &settings(OutputFormat::Jpeg));
+        let (status, _, body) = wait_ready(&facade, &job);
+        assert_eq!(status, 503);
+        assert!(!body.is_empty(), "the scan error is passed to the client");
+        let (_, _, st) = http(&facade, "GET", "/eSCL/ScannerStatus", "");
+        assert!(String::from_utf8_lossy(&st).contains("Aborted"));
+    }
+
+    #[test]
+    fn adf_refresh_follows_set_device_and_ignores_dead_soap() {
+        let fake = crate::fake::FakeDevice::start_with(crate::fake::FakeOptions {
+            paper_in_adf: true,
+            ..crate::fake::FakeOptions::default()
+        })
+        .unwrap();
+        let facade = EsclFacade::start(None).unwrap();
+        facade.refresh_adf_from_device();
+        assert!(!facade.adf_loaded(), "no device: nothing to probe");
+        facade.set_device(device_at(&fake.host(), JobProtocol::Soap { port: fake.port() }));
+        facade.refresh_adf_from_device();
+        assert!(facade.adf_loaded(), "fake reports paper in the ADF");
+        // A fresh probe is rate-limited to once a second.
+        fake.set_paper_in_adf(false);
+        facade.refresh_adf_from_device();
+        assert!(facade.adf_loaded(), "cached within one second");
+
+        // SOAP that is dead or refuses: the last known state stays.
+        let dead = crate::fake::FakeDevice::start_with(crate::fake::FakeOptions {
+            soap_dead: true,
+            ..crate::fake::FakeOptions::default()
+        })
+        .unwrap();
+        assert_eq!(probe_paper_in_adf(&dead.host(), dead.port()), None);
+        assert_eq!(probe_paper_in_adf("127.0.0.1", closed_port()), None);
+        facade.set_device(device_at("127.0.0.1", JobProtocol::Wsd { port: closed_port() }));
+        facade.refresh_adf_from_device();
+        assert!(facade.adf_loaded());
     }
 
     #[test]
