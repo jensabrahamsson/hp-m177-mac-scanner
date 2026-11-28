@@ -60,11 +60,11 @@ the HPSimpleScan-shaped `wscn:CreateScanJobRequest` ticket and retries the
 short `CreateScanJob` operation name if the device rejects the first.
 
 `scan()` timeouts on SOAP: CreateScanJob **8s**, GetJobInfo poll deadline
-**20s** (4s per poll), RetrieveImage **20s**. CreateScanJob **Error 13**
-(device busy / wedged) is retried a few times (~800 ms apart). After those
-retries, or on transport timeout, Error 4 / tag mismatch, empty retrieve, or
-a SOAP fault, `scan()` falls through to WSD. After a successful SOAP
-retrieve the client sends a best-effort `CancelJob`.
+**20s** (4s per poll), RetrieveImage **20s**. gSOAP fault codes are not
+"busy" signals: **Error 4** is `SOAP_TYPE` and **Error 13** is
+`SOAP_NO_METHOD`. On timeout, any SOAP fault, or an empty retrieve, `scan()`
+falls through to WSD. After a successful SOAP retrieve the client sends a
+best-effort `CancelJob`.
 
 ## WSD Scan on 3911
 
@@ -78,9 +78,43 @@ retrieve the client sends a best-effort `CancelJob`.
 - `RetrieveImage` returns `multipart/related` XOP; the image part is
   `image/bmp` (32-bit top-down DIB, ~2528×3465 at 300 dpi)
 - The client converts BMP → JPEG / PDF / TIFF
-- WSD CreateScanJob timeout **8s**; RetrieveImage **90s** (a 300 dpi BMP is
-  large). The SOAP path tries WSD on the SOAP port `/scanner` first, then
-  TCP **3911**.
+- The SOAP path tries WSD on the SOAP port `/scanner` first (live: fault
+  Error 8), then TCP **3911**.
+
+### WSD job lifecycle (measured live, 2026-11-28)
+
+- A job exists from the moment `CreateScanJob` **arrives**. If the client
+  closes the connection before the answer, the job stays `Pending`
+  indefinitely (observed > 60 s) while a job answered normally but never
+  retrieved disappears after ~10 s.
+- While any job is pending, a new `CreateScanJob` is held **~10 s** and
+  then answered HTTP 500 `wscn:ServerErrorNotAcceptingJobs`
+  (`fixtures/live/wsd-CreateScanJob-NotAcceptingJobs.xml`). SOAP 8289 shares
+  the scan engine and reports `Processing` / `Busy` meanwhile. Before the
+  fix this looked like a timeout and needed a printer restart.
+- `CreateScanJob` is answered only after lamp warm-up / calibration: 0.4 s
+  warm at the same resolution, **5–8 s** after switching to 600 dpi, more
+  from sleep. RetrieveImage: 100 dpi colour 8 s / 2 MB, 300 dpi 9 s /
+  35 MB, 600 dpi 35 s / 140 MB.
+- `GetActiveJobs` (`fixtures/live/wsd-GetActiveJobs-*.xml`) answers in
+  milliseconds even while a job is pending; `CancelJob` releases a pending
+  job immediately (`fixtures/live/wsd-CancelJob.xml`).
+
+`scan()` therefore, on every WSD job:
+
+1. lists active jobs and cancels the ones it created (`JobOriginatingUserName`
+   `hp-m177`); another computer's job is waited out for up to 30 s and never
+   cancelled (`ScannerBusy` after that);
+2. treats a silent `GetActiveJobs` (no HTTP answer in 5 s) as an unreachable
+   service, so a dead host does not cost the long create timeout;
+3. waits up to **60 s** for `CreateScanJob`, retrying `NotAcceptingJobs`
+   within the 30 s busy window; if the answer never comes it cancels its own
+   pending jobs before returning;
+4. retrieves with a dpi-scaled timeout (**60 s** up to 300 dpi, **180 s** to
+   600, 400 s above) and cancels the job if the retrieve fails.
+
+For SOAP device records the own-job cleanup also runs before the SOAP
+attempt, since a pending WSD job blocks SOAP too.
 
 `scan()` on a newly added host prefers **native eSCL ScanJobs** when
 `GET /eSCL/ScanJobs` is not 404, else HP SOAP, else WSD. The AirScan
@@ -119,4 +153,6 @@ chunks are concatenated by `extract_image`;
 Live WSD RetrieveImage MTOM/XOP (captured 2026-08-21 from this MFP, 100
 dpi platen) is `fixtures/live/wsd-RetrieveImage.mtom`. Live SOAP
 RetrieveImage DIME JPEG was not captured: CreateScanJob on TCP 8289
-returned Error 13 (busy) after the WSD job.
+returned Error 13. That is gSOAP `SOAP_NO_METHOD` (and Error 4 is
+`SOAP_TYPE`), not "busy": on this firmware SOAP CreateScanJob faults even
+when the scanner is idle.

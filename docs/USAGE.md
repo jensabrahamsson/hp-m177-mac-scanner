@@ -50,7 +50,7 @@ hp-m177 bridge [--port 8087] [--bind ADDR] [--no-advertise]
 This firmware’s native eSCL ScanJobs are 404. SOAP 8289 is used when it
 answers; otherwise the saved job protocol is WSD (`dib`). `scan` talks SOAP
 (CreateScanJob → GetJobInfo → RetrieveImage DIME) and falls back to WSD
-on timeout, Error 4, Error 13 after a few busy retries, or an empty image.
+on timeout, a SOAP fault (Error 4 / Error 13), or an empty image.
 PDF and TIFF are built locally. Default `--output` is
 `~/Documents/scan-<timestamp>.<ext>`. CLI default DPI is **300**; the
 AppKit window defaults to **100**.

@@ -224,6 +224,13 @@ fn soap_timeout_falls_back_to_wsd_dib() {
             }
             if req.url.contains("/scanner") {
                 let text = String::from_utf8_lossy(&req.body);
+                if text.contains("GetActiveJobs") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: include_bytes!("../fixtures/live/wsd-GetActiveJobs-empty.xml").to_vec(),
+                    });
+                }
                 if text.contains("CreateScanJob") {
                     assert!(text.contains("<sca:Format>dib</sca:Format>"));
                     return Ok(HttpResponse {
@@ -475,7 +482,7 @@ fn soap_retrieve_http_error_falls_back_to_listening_wsd() {
 }
 
 #[test]
-fn soap_busy_error13_retries_then_scans() {
+fn soap_error13_no_method_falls_through_to_wsd_quickly() {
     use hp_m177::fake::FakeOptions;
     use hp_m177::model::{ColorMode, DeviceRecord, JobProtocol, OutputFormat, ScanSource};
     let fake = FakeDevice::start_with(FakeOptions {
@@ -503,10 +510,10 @@ fn soap_busy_error13_retries_then_scans() {
         region: None,
     };
     let started = std::time::Instant::now();
-    let out = scan(&t, &rec, &req).expect("retry after Error 13");
+    let out = scan(&t, &rec, &req).expect("Error 13 (SOAP_NO_METHOD) must reach WSD");
     assert!(started.elapsed().as_secs() < 5);
     assert!(imagefmt::is_jpeg(&out.bytes));
-    assert!(fake.last_create_job_xml().contains("CreateScanJob"));
+    assert!(fake.last_wsd_create_xml().contains("CreateScanJob"));
 }
 
 #[test]

@@ -116,6 +116,51 @@ impl UreqTransport {
 
 impl Transport for UreqTransport {
     fn execute(&self, req: HttpRequest) -> Result<HttpResponse> {
+        if !trace_enabled() {
+            return self.execute_inner(req);
+        }
+        let started = std::time::Instant::now();
+        let what = describe(&req);
+        let timeout = req.timeout;
+        let result = self.execute_inner(req);
+        let ms = started.elapsed().as_millis();
+        let outcome = match &result {
+            Ok(r) => format!("{} {}B", r.status, r.body.len()),
+            Err(e) => format!("ERR {}", one_line(&e.to_string())),
+        };
+        eprintln!("[trace] {:>6}ms {} (timeout {:?}) -> {}", ms, what, timeout, outcome);
+        result
+    }
+}
+
+fn trace_enabled() -> bool {
+    std::env::var_os("HP_M177_TRACE").map_or(false, |v| !v.is_empty() && v != "0")
+}
+
+fn one_line(s: &str) -> String {
+    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let limit = if std::env::var("HP_M177_TRACE").as_deref() == Ok("2") { 8192 } else { 240 };
+    flat.chars().take(limit).collect()
+}
+
+/// `POST http://h:8289/ CreateScanJobRequest` style label for trace lines.
+fn describe(req: &HttpRequest) -> String {
+    let method = match req.method {
+        Method::Get => "GET",
+        Method::Post => "POST",
+        Method::Delete => "DELETE",
+    };
+    let body = String::from_utf8_lossy(&req.body[..req.body.len().min(4096)]);
+    let action = ["GetScannerElements", "CreateScanJob", "GetJobInfo", "RetrieveImage", "CancelJob", "GetActiveJobs"]
+        .iter()
+        .find(|a| body.contains(*a))
+        .copied()
+        .unwrap_or("");
+    format!("{method} {} {action}", req.url)
+}
+
+impl UreqTransport {
+    fn execute_inner(&self, req: HttpRequest) -> Result<HttpResponse> {
         let agent = self.agent();
         let mut call = match req.method {
             Method::Get => agent.get(&req.url),

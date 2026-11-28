@@ -26,6 +26,15 @@ pub struct FakeState {
     pub paper_in_adf: bool,
     pub busy_creates_seen: u32,
     pub retrieve_count: u32,
+    /// WSD jobs the device still holds (created, not yet retrieved or cancelled).
+    pub wsd_jobs: Vec<FakeWsdJob>,
+}
+
+/// One entry of the live `GetActiveJobs` list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeWsdJob {
+    pub id: u32,
+    pub user: String,
 }
 
 #[derive(Clone)]
@@ -45,6 +54,16 @@ impl FakeDevice {
         let state = Arc::new(Mutex::new(FakeState {
             paper_in_adf: opts.paper_in_adf,
             adf_pages_remaining: if opts.paper_in_adf { opts.adf_pages } else { 0 },
+            wsd_jobs: opts
+                .pending_wsd_jobs
+                .iter()
+                .enumerate()
+                .map(|(i, user)| FakeWsdJob {
+                    id: 900 + i as u32,
+                    user: user.clone(),
+                })
+                .collect(),
+            job_counter: 100,
             ..FakeState::default()
         }));
         let server = Server::from_listener(listener, None).map_err(|e| {
@@ -86,6 +105,11 @@ impl FakeDevice {
         self.state.lock().unwrap().paper_in_adf = loaded;
     }
 
+    /// WSD jobs the fake device is still holding.
+    pub fn active_wsd_jobs(&self) -> Vec<FakeWsdJob> {
+        self.state.lock().unwrap().wsd_jobs.clone()
+    }
+
     pub fn retrieve_count(&self) -> u32 {
         self.state.lock().unwrap().retrieve_count
     }
@@ -117,6 +141,15 @@ pub struct FakeOptions {
     pub hang_retrieve: bool,
     /// Hold WSD RetrieveImage until the client times out.
     pub hang_wsd_retrieve: bool,
+    /// WSD CreateScanJob answers only after this long (lamp warm-up and
+    /// calibration). Like the live firmware, the job exists from the moment
+    /// the request arrives, even if the client gives up waiting.
+    pub wsd_create_delay_ms: u64,
+    /// While a job is pending, a new WSD CreateScanJob is held this long and
+    /// then answered with `ServerErrorNotAcceptingJobs` (live: ~10 s).
+    pub wsd_blocked_create_ms: u64,
+    /// Jobs already pending when the fake starts, as `JobOriginatingUserName`s.
+    pub pending_wsd_jobs: Vec<String>,
 }
 
 impl Default for FakeOptions {
@@ -136,6 +169,9 @@ impl Default for FakeOptions {
             hang_get_job_info: false,
             hang_retrieve: false,
             hang_wsd_retrieve: false,
+            wsd_create_delay_ms: 0,
+            wsd_blocked_create_ms: 10_000,
+            pending_wsd_jobs: Vec::new(),
         }
     }
 }
@@ -159,6 +195,36 @@ fn run_server(server: Server, state: Arc<Mutex<FakeState>>, opts: FakeOptions) {
         let hang = (opts.hang_get_job_info && text.contains("GetJobInfo"))
             || (opts.hang_retrieve && text.contains("RetrieveImage") && !url.contains("/scanner") && !text.contains("wdp/scan"))
             || (opts.hang_wsd_retrieve && text.contains("RetrieveImage") && (url.contains("/scanner") || text.contains("wdp/scan")));
+        let is_wsd = url.contains("/scanner") || text.contains("wdp/scan");
+        let delayed_wsd = if is_wsd && text.contains("CreateScanJob") {
+            wsd_create_admission(&state, &opts, &text)
+        } else {
+            None
+        };
+        if let Some((delay, outcome)) = delayed_wsd {
+            let state_h = state.clone();
+            let opts_h = opts.clone();
+            thread::spawn(move || {
+                thread::sleep(delay);
+                let (status, ctype, payload) = match outcome {
+                    WsdAdmission::Accepted(id) => wsd_create_response(id),
+                    WsdAdmission::NotAccepting => wsd_not_accepting(),
+                };
+                let _ = (&state_h, &opts_h);
+                let mut response = Response::new(
+                    StatusCode(status),
+                    Vec::new(),
+                    Cursor::new(payload),
+                    None,
+                    None,
+                );
+                if let Ok(h) = Header::from_bytes(b"Content-Type", ctype.as_bytes()) {
+                    response = response.with_header(h);
+                }
+                let _ = req.respond(response);
+            });
+            continue;
+        }
         if hang {
             let state_h = state.clone();
             let opts_h = opts.clone();
@@ -247,15 +313,21 @@ fn handle(
             return (500, "text/plain".into(), b"soap wedged".to_vec());
         }
         let mut xml = include_str!("../fixtures/live/soap-GetScannerElements.xml").to_string();
-        let paper = if state.lock().unwrap().paper_in_adf {
-            "true"
-        } else {
-            "false"
+        let (paper, engine_busy) = {
+            let st = state.lock().unwrap();
+            (if st.paper_in_adf { "true" } else { "false" }, !st.wsd_jobs.is_empty())
         };
         xml = xml.replace(
             "<PaperInADF>false</PaperInADF>",
             &format!("<PaperInADF>{paper}</PaperInADF>"),
         );
+        if engine_busy {
+            // Live: SOAP and WSD share one scan engine.
+            xml = xml.replace(
+                "<ScannerState>Idle</ScannerState><ScannerStateReason>None</ScannerStateReason>",
+                "<ScannerState>Processing</ScannerState><ScannerStateReason>Busy</ScannerStateReason>",
+            );
+        }
         return (202, "application/soap+xml; charset=utf-8".into(), xml.into_bytes());
     }
     if body.contains("CreateScanJob") {
@@ -417,37 +489,55 @@ fn handle_wsd(
     state: &Arc<Mutex<FakeState>>,
     _opts: &FakeOptions,
 ) -> (u16, String, Vec<u8>) {
-    if body.contains("CreateScanJob") {
-        let ticket = soap::parse_job_ticket(body);
+    if body.contains("GetActiveJobs") {
+        let st = state.lock().unwrap();
+        let jobs: String = st
+            .wsd_jobs
+            .iter()
+            .map(|j| {
+                format!(
+                    "<wscn:JobSummary><wscn:JobId>{id}</wscn:JobId><wscn:JobName>{user}</wscn:JobName><wscn:JobOriginatingUserName>{user}</wscn:JobOriginatingUserName><wscn:JobState>Pending</wscn:JobState><wscn:JobStateReasons><wscn:JobStateReason>None</wscn:JobStateReason></wscn:JobStateReasons><wscn:ScansCompleted>0</wscn:ScansCompleted></wscn:JobSummary>",
+                    id = j.id,
+                    user = j.user
+                )
+            })
+            .collect();
+        let xml = include_str!("../fixtures/live/wsd-GetActiveJobs-empty.xml")
+            .replace("<wscn:ActiveJobs></wscn:ActiveJobs>", &format!("<wscn:ActiveJobs>{jobs}</wscn:ActiveJobs>"));
+        return (200, "application/soap+xml; charset=utf-8".into(), xml.into_bytes());
+    }
+    if body.contains("CancelJobRequest") {
+        let id: u32 = first_text(body, "JobId").and_then(|s| s.parse().ok()).unwrap_or(0);
         let mut st = state.lock().unwrap();
-        st.last_wsd_create_xml = body.to_string();
-        st.last_create_job_xml = body.to_string();
-        st.create_job_bodies.push(body.to_string());
-        st.job_counter += 1;
-        let id = st.job_counter;
-        if let Some(t) = &ticket {
-            st.adf_pages_remaining = if t.source == crate::model::ScanSource::Adf {
-                if st.paper_in_adf {
-                    1
-                } else {
-                    0
-                }
-            } else {
-                1
-            };
-        } else {
-            st.adf_pages_remaining = 1;
+        let before = st.wsd_jobs.len();
+        st.wsd_jobs.retain(|j| j.id != id);
+        if st.wsd_jobs.len() == before {
+            return (
+                500,
+                "application/soap+xml; charset=utf-8".into(),
+                br#"<?xml version="1.0"?><SOAP-ENV:Envelope xmlns:SOAP-ENV="http://www.w3.org/2003/05/soap-envelope"><SOAP-ENV:Body><SOAP-ENV:Fault><SOAP-ENV:Code><SOAP-ENV:Value>SOAP-ENV:Sender</SOAP-ENV:Value><SOAP-ENV:Subcode><SOAP-ENV:Value>wscn:ClientErrorJobIdNotFound</SOAP-ENV:Value></SOAP-ENV:Subcode></SOAP-ENV:Code></SOAP-ENV:Fault></SOAP-ENV:Body></SOAP-ENV:Envelope>"#.to_vec(),
+            );
         }
-        let xml = format!(
-            r#"<?xml version="1.0"?><SOAP-ENV:Envelope xmlns:SOAP-ENV="http://www.w3.org/2003/05/soap-envelope" xmlns:wscn="http://schemas.microsoft.com/windows/2006/08/wdp/scan"><SOAP-ENV:Body><wscn:CreateScanJobResponse><wscn:JobId>{id}</wscn:JobId><wscn:JobToken>tok-{id}</wscn:JobToken></wscn:CreateScanJobResponse></SOAP-ENV:Body></SOAP-ENV:Envelope>"#
-        );
         return (
             200,
             "application/soap+xml; charset=utf-8".into(),
-            xml.into_bytes(),
+            include_bytes!("../fixtures/live/wsd-CancelJob.xml").to_vec(),
         );
     }
     if body.contains("RetrieveImage") {
+        let id: u32 = first_text(body, "JobId").and_then(|s| s.parse().ok()).unwrap_or(0);
+        {
+            let mut st = state.lock().unwrap();
+            let before = st.wsd_jobs.len();
+            st.wsd_jobs.retain(|j| j.id != id);
+            if st.wsd_jobs.len() == before {
+                return (
+                    500,
+                    "application/soap+xml; charset=utf-8".into(),
+                    br#"<?xml version="1.0"?><SOAP-ENV:Envelope xmlns:SOAP-ENV="http://www.w3.org/2003/05/soap-envelope"><SOAP-ENV:Body><SOAP-ENV:Fault><SOAP-ENV:Code><SOAP-ENV:Value>SOAP-ENV:Sender</SOAP-ENV:Value><SOAP-ENV:Subcode><SOAP-ENV:Value>wscn:ClientErrorJobIdNotFound</SOAP-ENV:Value></SOAP-ENV:Subcode></SOAP-ENV:Code></SOAP-ENV:Fault></SOAP-ENV:Body></SOAP-ENV:Envelope>"#.to_vec(),
+                );
+            }
+        }
         let bmp = crate::imagefmt::solid_bmp_bgra(2, 2, 0, 0, 255);
         let mtom = crate::wsd::wrap_bmp_mtom(&bmp);
         return (
@@ -465,6 +555,60 @@ fn handle_wsd(
         200,
         "application/soap+xml; charset=utf-8".into(),
         xml.into_bytes(),
+    )
+}
+
+enum WsdAdmission {
+    Accepted(u32),
+    NotAccepting,
+}
+
+/// Decide a WSD CreateScanJob the way the live M177fw does: a pending job
+/// blocks new jobs (held ~10 s, then `ServerErrorNotAcceptingJobs`);
+/// otherwise the job is registered immediately and answered after the
+/// warm-up / calibration delay.
+fn wsd_create_admission(
+    state: &Arc<Mutex<FakeState>>,
+    opts: &FakeOptions,
+    body: &str,
+) -> Option<(std::time::Duration, WsdAdmission)> {
+    let ticket = soap::parse_job_ticket(body);
+    let mut st = state.lock().unwrap();
+    st.last_wsd_create_xml = body.to_string();
+    st.last_create_job_xml = body.to_string();
+    st.create_job_bodies.push(body.to_string());
+    if !st.wsd_jobs.is_empty() {
+        return Some((
+            std::time::Duration::from_millis(opts.wsd_blocked_create_ms),
+            WsdAdmission::NotAccepting,
+        ));
+    }
+    st.job_counter += 1;
+    let id = st.job_counter;
+    st.wsd_jobs.push(FakeWsdJob {
+        id,
+        user: "hp-m177".into(),
+    });
+    let adf = ticket.map_or(false, |t| t.source == crate::model::ScanSource::Adf);
+    st.adf_pages_remaining = if !adf || st.paper_in_adf { 1 } else { 0 };
+    Some((
+        std::time::Duration::from_millis(opts.wsd_create_delay_ms),
+        WsdAdmission::Accepted(id),
+    ))
+}
+
+fn wsd_create_response(id: u32) -> (u16, String, Vec<u8>) {
+    let xml = format!(
+        r#"<?xml version="1.0"?><SOAP-ENV:Envelope xmlns:SOAP-ENV="http://www.w3.org/2003/05/soap-envelope" xmlns:wscn="http://schemas.microsoft.com/windows/2006/08/wdp/scan"><SOAP-ENV:Body><wscn:CreateScanJobResponse><wscn:JobId>{id}</wscn:JobId><wscn:JobToken>tok-{id}</wscn:JobToken></wscn:CreateScanJobResponse></SOAP-ENV:Body></SOAP-ENV:Envelope>"#
+    );
+    (200, "application/soap+xml; charset=utf-8".into(), xml.into_bytes())
+}
+
+fn wsd_not_accepting() -> (u16, String, Vec<u8>) {
+    (
+        500,
+        "application/soap+xml; charset=utf-8".into(),
+        include_bytes!("../fixtures/live/wsd-CreateScanJob-NotAcceptingJobs.xml").to_vec(),
     )
 }
 
