@@ -904,3 +904,51 @@ fn trace_logs_every_call_with_its_outcome() {
     assert!(out.status.success());
     assert!(!String::from_utf8_lossy(&out.stderr).contains("[trace]"));
 }
+
+// ---- Scanner not reachable yet -------------------------------------------------
+
+/// Connects to 3911 time out (no SYN-ACK) for a while, e.g. while the Mac's
+/// network or the scanner is still coming up, then succeed.
+#[test]
+fn unreachable_wsd_port_is_waited_for_instead_of_failing_the_scan() {
+    let s = fake(FakeOptions {
+        soap_create_fault: true,
+        wsd_service: false,
+        ..FakeOptions::default()
+    });
+    let w = fake(FakeOptions::default());
+    let asleep = AtomicU32::new(5);
+    let t = Wire::new().route(SOAP, &s).route(WSD, &w).hook(move |req, fwd| {
+        if port_of(&req.url) == WSD
+            && asleep
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            return Err(Error::Transport {
+                url: req.url.clone(),
+                detail: format!("{}: Connection Failed: Connect error: connection timed out", req.url),
+            });
+        }
+        fwd(req.clone())
+    });
+    let (out, phases) = phases_of(&t, &device(JobProtocol::Soap { port: SOAP }), &platen_jpeg());
+    let out = out.expect("a scanner that becomes reachable must still scan");
+    assert!(imagefmt::is_jpeg(&out.bytes));
+    let warm = phases.iter().position(|p| *p == Progress::WarmingUp).expect("warming-up while it wakes");
+    let scanning = phases.iter().position(|p| *p == Progress::Scanning).unwrap();
+    assert!(warm < scanning, "{phases:?}");
+    assert!(w.active_wsd_jobs().is_empty());
+}
+
+#[test]
+fn refused_wsd_port_fails_fast() {
+    let s = fake(FakeOptions {
+        soap_create_fault: true,
+        wsd_service: false,
+        ..FakeOptions::default()
+    });
+    let t = Wire::new().route(SOAP, &s);
+    let started = Instant::now();
+    let err = scan(&t, &device(JobProtocol::Soap { port: SOAP }), &platen_jpeg()).unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}: {err}", started.elapsed());
+}

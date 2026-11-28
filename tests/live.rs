@@ -83,14 +83,15 @@ fn scanner_url() -> String {
 /// Jobs this client owns that are still on the scanner.
 fn our_jobs() -> Vec<wsd::ActiveJob> {
     let url = scanner_url();
-    let resp = UreqTransport::default()
-        .execute(wsd::request(
+    let ask = || {
+        UreqTransport::default().execute(wsd::request(
             &url,
             wsd::ACTION_GET_ACTIVE_JOBS,
             wsd::get_active_jobs_xml(&url),
             Duration::from_secs(10),
         ))
-        .expect("GetActiveJobs");
+    };
+    let resp = ask().or_else(|_| ask()).expect("GetActiveJobs");
     wsd::parse_active_jobs(&resp.text())
         .into_iter()
         .filter(|j| j.owner.starts_with(wsd::JOB_OWNER))
@@ -119,8 +120,9 @@ fn assert_jpeg(path: &Path, dpi: u32) {
 #[test]
 #[ignore = "needs a real scanner: HP_M177_LIVE_HOST"]
 fn a_resolution_change_cycle_completes_and_leaves_no_job() {
+    // Runs first (alphabetical): after the scanner has idled this is the
+    // cold-start scan, so nothing touches 3911 before it.
     let home = Home::new("cycle");
-    assert_no_jobs_left();
     for dpi in [100u32, 600, 300, 100] {
         let dest = home.path(&format!("cycle-{dpi}.jpg"));
         let (out, took) = home.scan(&["--dpi", &dpi.to_string(), "--progress"], &dest);

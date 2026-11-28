@@ -50,6 +50,18 @@ pub enum Error {
 }
 
 impl Error {
+    /// The TCP connect itself timed out: nothing answered the SYN (host not
+    /// reachable yet). A refused connect or a stalled answer is not this.
+    pub fn is_connect_timeout(&self) -> bool {
+        match self {
+            Self::Transport { detail, .. } => {
+                let d = detail.to_ascii_lowercase();
+                d.contains("connect") && d.contains("timed out")
+            }
+            _ => false,
+        }
+    }
+
     pub fn msg(text: impl Into<String>) -> Self {
         Self::Message(text.into())
     }

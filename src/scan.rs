@@ -40,6 +40,11 @@ fn wsd_busy_deadline() -> Duration {
     WSD_BUSY_DEADLINE
 }
 const WSD_JOB_ADMIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// A connect timeout (no SYN-ACK) means the scanner is not reachable yet:
+/// waking up, the Mac's Wi-Fi reconnecting, or a firewall prompt holding the
+/// connection. Keep knocking this long before giving up.
+const WSD_WAKE_DEADLINE: Duration = Duration::from_secs(90);
+const WSD_WAKE_POLL: Duration = Duration::from_secs(1);
 const SOAP_BUSY_RETRIES: u32 = 3;
 const SOAP_BUSY_WAIT: Duration = Duration::from_millis(800);
 
@@ -140,7 +145,9 @@ fn release_abandoned(transport: &dyn Transport, device: &DeviceRecord) -> usize 
     ports.dedup();
     let mut cancelled = 0;
     for p in ports {
-        let (n, _) = wsd_release_own_jobs(transport, &wsd::scanner_url(&device.host, p));
+        // No wake wait here: a sleeping WSD port is waited for once the scan
+        // is committed to WSD (`wsd_create_when_free`).
+        let (n, _) = wsd_release_own_jobs(transport, &wsd::scanner_url(&device.host, p), false);
         cancelled += n;
     }
     cancelled
@@ -710,7 +717,7 @@ fn wsd_create_when_free(
 ) -> Result<soap::CreatedJob> {
     let busy_since = Instant::now();
     loop {
-        let foreign = match wsd_release_own_jobs(transport, url).1 {
+        let foreign = match wsd_release_own_jobs(transport, url, true).1 {
             Engine::Free => None,
             Engine::HeldBy(id) => Some(id),
             // GetActiveJobs answers in milliseconds even while a job is
@@ -754,7 +761,7 @@ fn wsd_create_when_free(
 }
 
 fn release_this_process_jobs(transport: &dyn Transport, url: &str) {
-    let _ = wsd_release_own_jobs(transport, url);
+    let _ = wsd_release_own_jobs(transport, url, false);
 }
 
 enum Engine {
@@ -768,7 +775,7 @@ enum Engine {
 
 /// Cancel every pending job this client abandoned; report how many, and
 /// who, if anyone, still holds the scanner. Caller holds the device lock.
-fn wsd_release_own_jobs(transport: &dyn Transport, url: &str) -> (usize, Engine) {
+fn wsd_release_own_jobs(transport: &dyn Transport, url: &str, wait_for_wake: bool) -> (usize, Engine) {
     let list = || {
         transport.execute(wsd::request(
             url,
@@ -777,9 +784,23 @@ fn wsd_release_own_jobs(transport: &dyn Transport, url: &str) -> (usize, Engine)
             WSD_JOB_ADMIN_TIMEOUT,
         ))
     };
-    // One retry: a single dropped answer (e.g. waking from sleep) must not
-    // fail the scan; two in a row mean the service is gone.
-    let xml = match list().or_else(|_| list()) {
+    // One retry: a single dropped answer must not fail the scan; two in a
+    // row mean the service is gone. A port that ignores connects is not
+    // reachable yet, not gone: knock until it answers.
+    let started = Instant::now();
+    let mut answer = match list() {
+        Err(e) if !e.is_connect_timeout() => list(),
+        first => first,
+    };
+    let asleep = |a: &Result<_>| matches!(a, Err(e) if e.is_connect_timeout());
+    if wait_for_wake && asleep(&answer) {
+        report(Progress::WarmingUp);
+    }
+    while wait_for_wake && asleep(&answer) && started.elapsed() < WSD_WAKE_DEADLINE {
+        thread::sleep(WSD_WAKE_POLL);
+        answer = list();
+    }
+    let xml = match answer {
         Ok(r) => r.text(),
         Err(e @ (Error::Transport { .. } | Error::Timeout(_))) => return (0, Engine::Silent(e)),
         Err(_) => return (0, Engine::Free),
