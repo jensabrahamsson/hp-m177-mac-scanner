@@ -41,7 +41,8 @@ hp-m177 list
 hp-m177 probe <host> [--soap-port] [--escl-port]
 hp-m177 scan [--source platen|adf] [--color color|gray|lineart] [--dpi 300]
              [--format jpeg|pdf|tiff] [--output PATH] [--device ID]
-             [--region x,y,w,h]
+             [--region x,y,w,h] [--progress]
+hp-m177 release [--device ID]
 hp-m177 add-printer [host]
 hp-m177 bridge [--port 8087] [--bind ADDR] [--no-advertise]
 ```
@@ -54,6 +55,17 @@ on timeout, a SOAP fault (Error 4 / Error 13), or an empty image.
 PDF and TIFF are built locally. Default `--output` is
 `~/Documents/scan-<timestamp>.<ext>`. CLI default DPI is **300**; the
 AppKit window defaults to **100**.
+
+`--progress` prints one `progress: <phase>` line on stderr per phase:
+`connecting`, `waiting-for-other-job`, `warming-up` (the MFP warms its lamp
+and calibrates; 5–10 s after a resolution change, longer from sleep),
+`scanning`, `saving`. Phases may repeat after a protocol fallback.
+
+`release` cancels scan jobs this Mac abandoned on the device (their
+hp-m177 process is gone). It never touches a scan that is still running or
+another computer's job. `scan` does the same cleanup on its own before every
+job, so an interrupted scan no longer needs a printer restart. Set
+`HP_M177_TRACE=1` to log every HTTP call with its timing.
 
 ## `hp-m177-bridge`
 
